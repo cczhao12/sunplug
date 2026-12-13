@@ -291,10 +291,11 @@ type timerItem struct {
 }
 
 type countdownData struct {
-	Count  int            `json:"count"`
-	Total  int            `json:"total"`
-	Action int            `json:"action"`
-	Raw    map[string]any `json:"raw"`
+	Count     int            `json:"count"`
+	Total     int            `json:"total"`
+	Action    int            `json:"action"`
+	SampledAt int64          `json:"sampled_at"`
+	Raw       map[string]any `json:"raw"`
 }
 
 type cloudClient struct {
@@ -477,7 +478,8 @@ func (c *cloudClient) countdown() (countdownData, error) {
 		remain = int(num(v))
 	}
 	return countdownData{
-		Count: remain, Total: total, Action: int(num(m["action"])), Raw: m,
+		Count: remain, Total: total, Action: int(num(m["action"])),
+		SampledAt: time.Now().Unix(), Raw: m,
 	}, nil
 }
 
@@ -875,6 +877,7 @@ func (p *poller) getCountdown() countdownData {
 
 func (p *poller) setCountdown(cd countdownData) {
 	p.mu.Lock()
+	cd.SampledAt = time.Now().Unix()
 	p.cd = cd
 	p.cdTS = time.Now()
 	p.mu.Unlock()
@@ -1385,7 +1388,7 @@ func (s *appServer) apiPost(w http.ResponseWriter, r *http.Request, path string)
 			return
 		}
 		s.poll.setCountdown(cd)
-		s.writeJSON(w, 200, map[string]any{"ok": true, "count": cd.Count, "total": cd.Total, "action": cd.Action, "raw": cd.Raw})
+		s.writeJSON(w, 200, map[string]any{"ok": true, "count": cd.Count, "total": cd.Total, "action": cd.Action, "sampled_at": cd.SampledAt, "raw": cd.Raw})
 	case "/api/countdown/delete":
 		if err := s.cloud.delCountdown(); err != nil {
 			s.cloudErr(w, err)
@@ -1397,7 +1400,7 @@ func (s *appServer) apiPost(w http.ResponseWriter, r *http.Request, path string)
 			return
 		}
 		s.poll.setCountdown(cd)
-		s.writeJSON(w, 200, map[string]any{"ok": true, "count": cd.Count, "total": cd.Total, "action": cd.Action, "raw": cd.Raw})
+		s.writeJSON(w, 200, map[string]any{"ok": true, "count": cd.Count, "total": cd.Total, "action": cd.Action, "sampled_at": cd.SampledAt, "raw": cd.Raw})
 	case "/api/led":
 		m := s.readJSON(r)
 		on, _ := m["on"].(bool)

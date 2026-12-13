@@ -9,6 +9,9 @@
     authRequired: true,
     timers: [],
     countdown: null,
+    countdownBusy: false,
+    serverTime: 0,
+    serverOffset: 0,
     pollTimer: null,
     busy: false,
     toggling: false,
@@ -137,8 +140,9 @@
       banner("");
     }
 
-    state.countdown = s.countdown || null;
+    if (!state.countdownBusy) state.countdown = s.countdown || null;
     state.serverTime = s.server_time || Math.floor(Date.now() / 1000);
+    state.serverOffset = state.serverTime - Date.now() / 1000;
     renderCountdown();
   }
 
@@ -374,10 +378,12 @@
   }
 
   async function loadCountdown() {
+    if (state.countdownBusy) return;
     try {
       const r = await api("api/state");
       state.countdown = r.countdown;
       state.serverTime = r.server_time || state.serverTime;
+      state.serverOffset = state.serverTime - Date.now() / 1000;
       renderCountdown();
     } catch (_) {}
   }
@@ -386,7 +392,14 @@
     const box = $("#countdownBox");
     const cd = state.countdown;
     const base = Number(cd?.count || 0);
-    const elapsed = state.serverTime ? Math.max(0, Date.now() / 1000 - state.serverTime) : 0;
+    const sampled = Number(cd?.sampled_at || 0);
+    const now = Date.now() / 1000 + (state.serverOffset || 0);
+    let elapsed = 0;
+    if (sampled) {
+      elapsed = Math.max(0, now - sampled);
+    } else if (state.serverTime) {
+      elapsed = Math.max(0, now - state.serverTime);
+    }
     const count = Math.max(0, Math.floor(base - elapsed));
     if (!count) {
       box.className = "countdown muted";
@@ -408,20 +421,42 @@
     const minutes = Number($("#countdownMinutes").value);
     if (!minutes || minutes < 1) return;
     const action = Number($("#countdownAction").value);
+    const total = Math.round(minutes * 60);
+    const prev = state.countdown;
+    state.countdownBusy = true;
+    const optimisticAt = Date.now() / 1000 + (state.serverOffset || 0);
+    state.countdown = { count: total, total, action, sampled_at: optimisticAt };
+    renderCountdown();
     try {
-      await api("api/countdown", { method: "POST", body: { seconds: minutes * 60, action } });
-      await loadCountdown();
+      const r = await api("api/countdown", { method: "POST", body: { seconds: total, action } });
+      state.countdown = r;
+      state.countdownBusy = false;
+      renderCountdown();
       banner("");
+      await loadState();
     } catch (err) {
+      state.countdownBusy = false;
+      state.countdown = prev;
+      renderCountdown();
       banner(`倒计时设置失败：${err.message}`, true);
     }
   }
 
   async function cancelCountdown() {
+    const prev = state.countdown;
+    state.countdownBusy = true;
+    state.countdown = { count: 0, total: 0, action: 0, sampled_at: Date.now() / 1000 + (state.serverOffset || 0) };
+    renderCountdown();
     try {
-      await api("api/countdown/delete", { method: "POST", body: {} });
-      await loadCountdown();
+      const r = await api("api/countdown/delete", { method: "POST", body: {} });
+      state.countdown = r;
+      state.countdownBusy = false;
+      renderCountdown();
+      await loadState();
     } catch (err) {
+      state.countdownBusy = false;
+      state.countdown = prev;
+      renderCountdown();
       banner(`取消失败：${err.message}`, true);
     }
   }
