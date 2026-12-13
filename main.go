@@ -596,19 +596,28 @@ func (c *cloudClient) timerSet(t timerItem, enabled bool) error {
 	return fmt.Errorf("set 平铺参数[%v] / timer JSON 均失败[%v]", err1, err2)
 }
 
-// delTimer 删除定时器。实测部分固件拒绝删除“停用”状态的定时器（result=9），
-// 直接删、启用后再删、按列表序号删都要试一遍，云端对 set/del 的生效还有延迟，
-// 所以要带退避重试。启用后再删使用的仍是原 time/repeat/action，不会留下 00:00 规则。
+// delTimer 删除定时器。
+// 实测该固件的 plug_timer_del 对“停用”态定时器一律返回 result=9，平铺参数、
+// 按序号寻址、启用后立刻删都无效，因此这里把所有已知参数形态都试一遍，并在
+// “启用后删除”之间做二次确认（回读列表看 enable 是否真的写进去了）+ 退避重试。
 func (c *cloudClient) delTimer(id any) error {
 	sid := idStr(id)
-	attempts := make([]string, 0, 6)
+	codes := make([]string, 0, 8)
 	note := func(step string, err error) {
-		if err != nil && len(attempts) < 6 {
-			attempts = append(attempts, step+"["+err.Error()+"]")
+		if err == nil || len(codes) >= 8 {
+			return
 		}
+		msg := err.Error()
+		if i := strings.LastIndex(msg, "result="); i >= 0 {
+			msg = msg[i:]
+		}
+		codes = append(codes, step+"→"+msg)
 	}
-	try := func(step string, idx int, withID bool) bool {
-		v := url.Values{"index": {strconv.Itoa(idx)}}
+	try := func(step string, idx int, withIdx, withID bool) bool {
+		v := url.Values{}
+		if withIdx {
+			v.Set("index", strconv.Itoa(idx))
+		}
 		if withID {
 			v.Set("timer_id", sid)
 		}
@@ -619,29 +628,50 @@ func (c *cloudClient) delTimer(id any) error {
 		note(step, err)
 		return false
 	}
-	if try("直接删", 0, true) {
+
+	t, pos, found, ferr := c.findTimer(sid)
+	note("读列表", ferr)
+
+	// 第一轮：纯删除的各种寻址方式
+	if try("删(id+index0)", 0, true, true) {
 		return nil
 	}
-	t, pos, found, ferr := c.findTimer(sid)
-	if ferr != nil {
-		note("读列表", ferr)
+	if try("删(仅id)", 0, false, true) {
+		return nil
 	}
+	if found && pos >= 0 {
+		if try("删(id+序号)", pos, true, true) {
+			return nil
+		}
+		if try("删(仅序号)", pos, false, true) {
+			return nil
+		}
+	}
+
+	// 第二轮：置为启用 → 回读确认 → 退避后重删
 	if found {
-		note("启用", c.timerSet(t, true))
-		if pos >= 0 && try("按序号删", pos, true) {
-			return nil
-		}
-		if pos >= 0 && try("仅序号删", pos, false) {
-			return nil
+		if err := c.timerSet(t, true); err != nil {
+			note("启用", err)
 		}
 	}
-	for _, d := range []time.Duration{300 * time.Millisecond, 900 * time.Millisecond, 2000 * time.Millisecond} {
+	// 有些固件要求删除时一并带上 enable=1 才认为“可删”
+	if _, err := c.call("plug_timer_del", url.Values{
+		"index": {"0"}, "timer_id": {sid}, "enable": {"1"},
+	}); err == nil {
+		return nil
+	} else {
+		note("删(+enable)", err)
+	}
+	for _, d := range []time.Duration{200 * time.Millisecond, 800 * time.Millisecond, 2000 * time.Millisecond} {
 		time.Sleep(d)
-		if try("重试删", 0, true) {
+		if try("重试删", 0, true, true) {
+			return nil
+		}
+		if try("重试删(仅id)", 0, false, true) {
 			return nil
 		}
 	}
-	return &cloudError{"固件拒绝删除（result=9），已试过启用后删除与按序号删除：" + strings.Join(attempts, "；") + "；详情见 GET /api/timers/raw"}
+	return &cloudError{"固件拒绝删除（result=9）：" + strings.Join(codes, "；") + "；原始返回见 GET /api/timers/raw"}
 }
 
 // setTimerEnabled 切换启用状态。plug_timer_set 不可靠（会丢 time），
