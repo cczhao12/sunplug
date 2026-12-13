@@ -163,6 +163,10 @@ button.small { background: transparent; border: 1px solid var(--line); color: va
 .modal-card hr { border: 0; border-top: 1px solid var(--line); margin: 16px 0; }
 .modal-card code { font-size: 11px; word-break: break-all; }
 
+.copy-row{display:flex;gap:8px;align-items:center;margin:8px 0 12px;background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:8px 10px}
+.copy-row code{flex:1;min-width:0;overflow:auto;white-space:nowrap;font-size:11px}
+.copy-row button{flex:0 0 auto}
+
 @media (min-width: 720px) {
   .modal { align-items: center; }
   .modal-card { border-radius: 20px; }

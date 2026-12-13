@@ -75,7 +75,7 @@ start_process() {
     [ -O "${LOG_FILE}" ] && rm -f "${LOG_FILE}"
 
     # 由降权后的 sh 打开日志再 exec，root 不碰日志；HOME 只设环境变量（Caddy 包初始化时就读 HOME），目录由程序自己创建。
-    HOME="${TRIM_PKGVAR}/home" setpriv --reuid="${TRIM_USERNAME}" --regid="${TRIM_GROUPNAME}" --init-groups \
+    HOME="${TRIM_PKGVAR}/home" SUNPLUG_NO_AUTH=1 setpriv --reuid="${TRIM_USERNAME}" --regid="${TRIM_GROUPNAME}" --init-groups \
         --inh-caps=-all,+net_bind_service --ambient-caps=-all,+net_bind_service \
         --bounding-set=-all,+net_bind_service --no-new-privs \
         /bin/sh -c 'exec "$0" "$1" >>"$2" 2>&1' "${BIN}" run "${LOG_FILE}" </dev/null &

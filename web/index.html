@@ -69,18 +69,6 @@
       <div id="baselineHint" class="muted small"></div>
     </section>
 
-    <section class="card">
-      <div class="section-head">
-        <h2>历史曲线</h2>
-        <div class="seg" id="rangeSeg">
-          <button data-days="7" class="active">7天</button>
-          <button data-days="30">30天</button>
-          <button data-days="90">90天</button>
-        </div>
-      </div>
-      <canvas id="chart" height="180"></canvas>
-      <div id="chartHint" class="muted small"></div>
-    </section>
 
     <section class="card">
       <div class="section-head">
@@ -132,6 +120,19 @@
         <button type="button" id="cancelCountdown" class="ghost">取消</button>
       </form>
     </section>
+    <section class="card">
+      <div class="section-head">
+        <h2>历史曲线</h2>
+        <div class="seg" id="rangeSeg">
+          <button data-days="7" class="active">7天</button>
+          <button data-days="30">30天</button>
+          <button data-days="90">90天</button>
+          <button data-hours="24">24小时</button>
+        </div>
+      </div>
+      <canvas id="chart" height="180"></canvas>
+      <div id="chartHint" class="muted small"></div>
+    </section>
   </main>
 </div>
 
@@ -143,8 +144,9 @@
     <label>刷新间隔 秒<input id="cfgInterval" type="number" min="5" max="120"></label>
     <div class="row"><button id="saveConfig" class="primary">保存设置</button></div>
     <hr>
-    <div class="muted small">云端登录过期时，从浏览器 <b>login.oray.com</b> 登录后打开
-      <code>user-api-v2.oray.com/authorization/session-token</code>，把 JSON 粘贴到这里。</div>
+    <div class="muted small">云端登录过期时，先在浏览器登录下面这个网址，再打开 token 网址，把返回的 JSON 粘贴到这里。</div>
+    <div class="copy-row"><code>https://login.oray.com</code><button type="button" id="copyLoginUrl" class="small">复制</button></div>
+    <div class="copy-row"><code>https://user-api-v2.oray.com/authorization/session-token</code><button type="button" id="copyTokenUrl" class="small">复制网址</button></div>
     <textarea id="tokenJson" placeholder='{"access_token":"...","refresh_token":"..."}'></textarea>
     <div class="row"><button id="importToken" class="primary">导入 Token</button></div>
     <p id="settingsMsg" class="muted small"></p>

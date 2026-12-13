@@ -1,6 +1,6 @@
 # SunPlug Lite
 
-向日葵 **C2-BLE-V3** 插座的 fnOS 原生控制页：开关、实时功率/电压/电流、今日/本周/本月/上月/累计用电、按日曲线、定时器、倒计时。
+向日葵 **C2-BLE-V3** 插座的 fnOS 原生控制页：开关、实时功率/电压/电流、今日/本周/本月/上月/累计用电、按日/按小时曲线、定时器、倒计时。
 
 **不需要 Docker**。Go 静态二进制 + fnOS FPK，从桌面 iframe 打开，进程只监听 `app.sock`，不占端口。
 
@@ -10,11 +10,9 @@
 
 1. 从 GitHub Actions 的 `sunplug-fpk` artifact 下载 `sunplug_0.1.<run>_x86.fpk`。
 2. fnOS 应用中心 → 手动安装 → 选择 FPK。
-3. 首次启动的访问密码写在：
-   - `/vol1/@appdata/sunplug/initial_password.txt`，或
-   - `${TRIM_PKGVAR}/sunplug.log` 里的 `initial password:`。
-4. 从 fnOS 桌面打开「插座控制」，输入密码。
-5. 设置页导入 Oray token（见下）。
+3. 从 fnOS 桌面打开「插座控制」。
+   FPK 版**不设应用密码**（`cmd/main` 设置 `SUNPLUG_NO_AUTH=1`），谁能使用由 fnOS 的应用访问权限控制。
+4. 设置页导入 Oray token（见下）。
 
 ## Oray token
 
@@ -51,8 +49,8 @@ push 到 `main` 或手动触发 `build-fpk`，会：
 - 数据目录：`${TRIM_PKGVAR}`（通常 `/vol1/@appdata/sunplug`）
   - `store.json`：配置、7 天采样、小时电量（600）
   - `token.json`：Oray token（600）
-  - `initial_password.txt`：首次密码（600）
-- 访问密码 PBKDF2-SHA256 存 `store.json`；cookie `HttpOnly` + `SameSite=Lax`。
+  - `initial_password.txt`：仅在未设置 `SUNPLUG_NO_AUTH=1` 直接运行二进制时生成
+- FPK 版由 fnOS 应用访问权限控制，不设应用密码；Docker 版仍使用访问密码（PBKDF2-SHA256 + HttpOnly cookie）。
 - SN 只显示前后 4 位；日志不打印 token/密码。
 - FPK 以 `run-as=root` 启动 `cmd/main`，随即 `setpriv` 降权到应用用户；进程只写 `TRIM_PKGVAR`，只监听 `TRIM_APPDEST/app.sock`。
 

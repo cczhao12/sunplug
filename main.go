@@ -672,8 +672,33 @@ func (s *store) history(days int) []map[string]any {
 		d := start.AddDate(0, 0, i)
 		key := d.Format("2006-01-02")
 		out = append(out, map[string]any{
-			"date": key,
-			"kwh":  round3(byDay[key] / 1000),
+			"date":  key,
+			"label": d.Format("01-02"),
+			"kwh":   round3(byDay[key] / 1000),
+		})
+	}
+	return out
+}
+
+func (s *store) historyHours(hours int) []map[string]any {
+	if hours < 1 {
+		hours = 1
+	}
+	if hours > 168 {
+		hours = 168
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now().In(loc)
+	end := time.Date(now.Year(), now.Month(), now.Day(), now.Hour(), 0, 0, 0, loc)
+	out := make([]map[string]any, 0, hours)
+	for i := hours - 1; i >= 0; i-- {
+		t := end.Add(-time.Duration(i) * time.Hour)
+		key := t.Format("2006-01-02T15")
+		out = append(out, map[string]any{
+			"date":  t.Format("2006-01-02T15:00"),
+			"label": t.Format("15:00"),
+			"kwh":   round3(s.data.Hours[key] / 1000),
 		})
 	}
 	return out
@@ -686,8 +711,11 @@ type authData struct {
 	initial string
 }
 
-func newAuth(st *store, dataDir string) *authData {
+func newAuth(st *store, dataDir string, noAuth bool) *authData {
 	a := &authData{st: st}
+	if noAuth {
+		return a
+	}
 	if st.data.PasswordHash == "" {
 		pw := os.Getenv("SUNPLUG_PASSWORD")
 		if pw == "" {
@@ -880,13 +908,14 @@ type appServer struct {
 	cloud     *cloudClient
 	poll      *poller
 	auth      *authData
+	noAuth    bool
 	loginMu   sync.Mutex
 	loginHits map[string][]time.Time
 }
 
-func newAppServer(st *store, tokens *tokenStore, cloud *cloudClient, poll *poller, auth *authData) *appServer {
+func newAppServer(st *store, tokens *tokenStore, cloud *cloudClient, poll *poller, auth *authData, noAuth bool) *appServer {
 	return &appServer{
-		st: st, tokens: tokens, cloud: cloud, poll: poll, auth: auth,
+		st: st, tokens: tokens, cloud: cloud, poll: poll, auth: auth, noAuth: noAuth,
 		loginHits: map[string][]time.Time{},
 	}
 }
@@ -947,6 +976,9 @@ func (s *appServer) cookie(r *http.Request) string {
 }
 
 func (s *appServer) require(w http.ResponseWriter, r *http.Request) bool {
+	if s.noAuth {
+		return true
+	}
 	if !s.auth.valid(s.cookie(r)) {
 		s.writeJSON(w, 401, map[string]any{"error": "unauthorized"})
 		return false
@@ -988,10 +1020,14 @@ func (s *appServer) api(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 	if path == "/api/health" {
 		st := s.poll.snapshot()
-		s.writeJSON(w, 200, map[string]any{"ok": true, "online": st.Online, "auth_error": st.AuthError})
+		s.writeJSON(w, 200, map[string]any{"ok": true, "online": st.Online, "auth_error": st.AuthError, "auth_required": !s.noAuth})
 		return
 	}
 	if path == "/api/login" {
+		if s.noAuth {
+			s.writeJSON(w, 200, map[string]any{"ok": true})
+			return
+		}
 		if r.Method != http.MethodPost {
 			s.writeJSON(w, 405, map[string]any{"error": "method"})
 			return
@@ -1059,10 +1095,19 @@ func (s *appServer) api(w http.ResponseWriter, r *http.Request) {
 			"poll_interval": s.poll.interval,
 			"baseline_kwh":  round3(s.st.data.Baseline),
 			"countdown":     cd, "server_time": time.Now().Unix(),
+			"auth_required": !s.noAuth,
 		})
 	case "/api/stats":
 		s.writeJSON(w, 200, s.st.stats())
 	case "/api/history":
+		if hv := r.URL.Query().Get("hours"); hv != "" {
+			hours, _ := strconv.Atoi(hv)
+			if hours == 0 {
+				hours = 24
+			}
+			s.writeJSON(w, 200, map[string]any{"hours": hours, "items": s.st.historyHours(hours)})
+			return
+		}
 		days, _ := strconv.Atoi(r.URL.Query().Get("days"))
 		if days == 0 {
 			days = 7
@@ -1245,8 +1290,9 @@ func main() {
 	cloud := &cloudClient{tokens: tokens, sn: sn()}
 	poll := &poller{c: cloud, st: st, interval: st.data.PollInterval}
 	poll.state = pollState{Online: false}
-	auth := newAuth(st, dataDir)
-	srv := newAppServer(st, tokens, cloud, poll, auth)
+	noAuth := env("SUNPLUG_NO_AUTH", "") == "1"
+	auth := newAuth(st, dataDir, noAuth)
+	srv := newAppServer(st, tokens, cloud, poll, auth, noAuth)
 	go poll.run()
 
 	var ln net.Listener

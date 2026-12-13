@@ -4,6 +4,9 @@
   const $ = (sel) => document.querySelector(sel);
   const state = {
     days: 7,
+    hours: 24,
+    mode: "day",
+    authRequired: true,
     timers: [],
     countdown: null,
     pollTimer: null,
@@ -103,6 +106,9 @@
     dot.className = "dot " + (s.online ? "on" : (s.auth_error ? "off" : "off"));
     dot.title = s.online ? "在线" : "离线";
 
+    state.authRequired = s.auth_required !== false;
+    $("#logoutBtn").classList.toggle("hidden", !state.authRequired);
+
     const on = s.on;
     $("#powerLabel").textContent = on === true ? "已开启" : on === false ? "已关闭" : "未知";
     $("#powerW").textContent = on === false ? "0" : num(s.power_w, 1);
@@ -169,7 +175,10 @@
 
   async function loadHistory() {
     try {
-      const h = await api(`/api/history?days=${state.days}`);
+      const path = state.mode === "hour"
+        ? `api/history?hours=${state.hours}`
+        : `api/history?days=${state.days}`;
+      const h = await api(path);
       drawChart(h.items || []);
     } catch (e) {
       if (e.message !== "unauthorized") $("#chartHint").textContent = `曲线加载失败：${e.message}`;
@@ -224,20 +233,20 @@
       ctx.globalAlpha = 1;
     }
 
-    const labelEvery = n <= 10 ? 1 : n <= 30 ? 5 : 15;
+    const labelEvery = n <= 10 ? 1 : n <= 24 ? 3 : n <= 30 ? 5 : 15;
     ctx.fillStyle = muted;
     ctx.font = "10px -apple-system, sans-serif";
     ctx.textAlign = "center";
     for (let i = 0; i < n; i += labelEvery) {
       const x = padL + i * (bw + gap) + bw / 2;
-      const d = items[i].date || "";
-      ctx.fillText(d.slice(5), x, cssH - 6);
+      const label = items[i].label || items[i].date || "";
+      ctx.fillText(label, x, cssH - 6);
     }
 
     if (allZero) {
       hint.textContent = "还没有足够的用电数据；运行一段时间后这里会出现柱状图。";
     } else {
-      hint.textContent = `最高 ${num(max, 2)} kWh · 共 ${n} 天`;
+      hint.textContent = `最高 ${num(max, 2)} kWh · 共 ${n} ${state.mode === "hour" ? "小时" : "天"}`;
     }
   }
 
@@ -454,6 +463,33 @@
     showLogin();
   }
 
+  async function copyText(text, btn) {
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        ta.remove();
+      }
+      const old = btn.textContent;
+      btn.textContent = "已复制";
+      setTimeout(() => { btn.textContent = old; }, 1500);
+    } catch (e) {
+      banner(`复制失败：${e.message}`, true);
+    }
+  }
+
+  $("#copyLoginUrl").addEventListener("click", (e) =>
+    copyText("https://login.oray.com", e.currentTarget));
+  $("#copyTokenUrl").addEventListener("click", (e) =>
+    copyText("https://user-api-v2.oray.com/authorization/session-token", e.currentTarget));
+
   // events
   $("#loginBtn").addEventListener("click", async () => {
     const pw = $("#password").value;
@@ -476,11 +512,19 @@
   });
 
   $("#rangeSeg").addEventListener("click", (e) => {
-    const btn = e.target.closest("button[data-days]");
+    const hourBtn = e.target.closest("button[data-hours]");
+    const dayBtn = e.target.closest("button[data-days]");
+    const btn = hourBtn || dayBtn;
     if (!btn) return;
     document.querySelectorAll("#rangeSeg button").forEach((b) => b.classList.remove("active"));
     btn.classList.add("active");
-    state.days = Number(btn.dataset.days);
+    if (hourBtn) {
+      state.mode = "hour";
+      state.hours = Number(hourBtn.dataset.hours);
+    } else {
+      state.mode = "day";
+      state.days = Number(dayBtn.dataset.days);
+    }
     loadHistory();
   });
 
