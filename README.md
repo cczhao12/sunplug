@@ -46,10 +46,10 @@
 需要 Go 1.23+ 和 `fnpack`（脚本会自动下载到 `build/fnpack`）：
 
 ```sh
-bash scripts/build.sh 0.1.5 amd64
+bash scripts/build.sh 0.1.6 amd64
 ```
 
-产物：`build/sunplug_0.1.5_x86.fpk`。
+产物：`build/sunplug_0.1.6_x86.fpk`。
 
 ## GitHub Actions
 
