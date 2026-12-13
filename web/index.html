@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0f1115">
+<title>插座控制</title>
+<link rel="stylesheet" href="style.css">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+</head>
+<body>
+
+<div id="login" class="view hidden">
+  <div class="login-card">
+    <div class="logo">🔌</div>
+    <h1>插座控制</h1>
+    <p class="muted">输入访问密码</p>
+    <input id="password" type="password" placeholder="密码" autocomplete="current-password">
+    <button id="loginBtn" class="primary">进入</button>
+    <p id="loginError" class="error"></p>
+  </div>
+</div>
+
+<div id="app" class="view hidden">
+  <header>
+    <div class="title">
+      <h1 id="plugName">插座</h1>
+      <p id="subtitle" class="muted">—</p>
+    </div>
+    <div class="header-actions">
+      <span id="onlineDot" class="dot" title="在线状态"></span>
+      <button id="refreshBtn" class="icon" title="刷新">⟳</button>
+      <button id="settingsBtn" class="icon" title="设置">⚙</button>
+    </div>
+  </header>
+
+  <div id="banner" class="banner hidden"></div>
+
+  <main>
+    <section class="card power-card">
+      <div class="power-head">
+        <div>
+          <div class="muted small">电源</div>
+          <div id="powerLabel" class="power-label">—</div>
+        </div>
+        <button id="toggleBtn" class="switch" aria-label="开关"><span></span></button>
+      </div>
+      <div class="power-value"><span id="powerW">0</span><small>W</small></div>
+      <div class="metrics">
+        <div><span id="voltage">—</span><small>V</small></div>
+        <div><span id="current">—</span><small>A</small></div>
+        <div><span id="updated">—</span><small>更新</small></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="section-head">
+        <h2>用电统计</h2>
+        <span id="statsUpdated" class="muted small"></span>
+      </div>
+      <div class="stats-grid">
+        <div><span id="today">0</span><small>今日 kWh</small></div>
+        <div><span id="week">0</span><small>本周 kWh</small></div>
+        <div><span id="month">0</span><small>本月 kWh</small></div>
+        <div><span id="lastmonth">0</span><small>上月 kWh</small></div>
+      </div>
+      <div class="total-row"><span>累计</span><b id="total">0</b><small>kWh</small></div>
+      <div id="baselineHint" class="muted small"></div>
+    </section>
+
+    <section class="card">
+      <div class="section-head">
+        <h2>历史曲线</h2>
+        <div class="seg" id="rangeSeg">
+          <button data-days="7" class="active">7天</button>
+          <button data-days="30">30天</button>
+          <button data-days="90">90天</button>
+        </div>
+      </div>
+      <canvas id="chart" height="180"></canvas>
+      <div id="chartHint" class="muted small"></div>
+    </section>
+
+    <section class="card">
+      <div class="section-head">
+        <h2>定时</h2>
+        <button id="addTimerBtn" class="small">+ 添加</button>
+      </div>
+      <div id="timers" class="list"></div>
+      <form id="timerForm" class="form hidden">
+        <label>时间
+          <input id="timerTime" type="time" required>
+        </label>
+        <div class="days" id="timerDays">
+          <label><input type="checkbox" data-bit="0"> 日</label>
+          <label><input type="checkbox" data-bit="1"> 一</label>
+          <label><input type="checkbox" data-bit="2"> 二</label>
+          <label><input type="checkbox" data-bit="3"> 三</label>
+          <label><input type="checkbox" data-bit="4"> 四</label>
+          <label><input type="checkbox" data-bit="5"> 五</label>
+          <label><input type="checkbox" data-bit="6"> 六</label>
+        </div>
+        <label>动作
+          <select id="timerAction">
+            <option value="1">开启</option>
+            <option value="0">关闭</option>
+          </select>
+        </label>
+        <label class="check"><input id="timerEnabled" type="checkbox" checked> 启用</label>
+        <div class="form-actions">
+          <button type="button" id="cancelTimer" class="ghost">取消</button>
+          <button type="submit" class="primary">保存</button>
+        </div>
+      </form>
+    </section>
+
+    <section class="card">
+      <div class="section-head"><h2>倒计时</h2></div>
+      <div id="countdownBox" class="countdown muted">无进行中的倒计时</div>
+      <form id="countdownForm" class="form inline">
+        <label>分钟后
+          <input id="countdownMinutes" type="number" min="1" max="1440" value="30">
+        </label>
+        <label>动作
+          <select id="countdownAction">
+            <option value="0">关闭</option>
+            <option value="1">开启</option>
+          </select>
+        </label>
+        <button type="submit" class="primary">开始</button>
+        <button type="button" id="cancelCountdown" class="ghost">取消</button>
+      </form>
+    </section>
+  </main>
+</div>
+
+<div id="settings" class="modal hidden">
+  <div class="modal-card">
+    <div class="section-head"><h2>设置</h2><button id="closeSettings" class="icon">✕</button></div>
+    <label>名称<input id="cfgName" maxlength="32"></label>
+    <label>累计基线 kWh<input id="cfgBaseline" type="number" min="0" step="0.01"></label>
+    <label>刷新间隔 秒<input id="cfgInterval" type="number" min="5" max="120"></label>
+    <div class="row"><button id="saveConfig" class="primary">保存设置</button></div>
+    <hr>
+    <div class="muted small">云端登录过期时，从浏览器 <b>login.oray.com</b> 登录后打开
+      <code>user-api-v2.oray.com/authorization/session-token</code>，把 JSON 粘贴到这里。</div>
+    <textarea id="tokenJson" placeholder='{"access_token":"...","refresh_token":"..."}'></textarea>
+    <div class="row"><button id="importToken" class="primary">导入 Token</button></div>
+    <p id="settingsMsg" class="muted small"></p>
+    <hr>
+    <button id="logoutBtn" class="ghost">退出登录</button>
+  </div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,17 @@
+appname               = sunplug
+version               = 0.1.0
+display_name          = 插座控制
+desc                  = 向日葵 C2-BLE-V3 的轻量控制中心：开关、实时功率/电压/电流、今日/本周/本月/上月/累计用电、按日曲线、定时器与倒计时。<br/> · 原生 Go 程序，无需 Docker；从 fnOS 桌面直接打开，不单独登录；<br/> · 数据只存在 NAS 本地，Oray token 加密权限 600；<br/> · 断网时无法开关/看实时数据（官方 App 同样），已写入插座的定时器仍会本地执行。
+platform              = x86
+source                = thirdparty
+maintainer            = 楠哥
+maintainer_url        = https://github.com/cczhao12/sunplug
+distributor           = 楠哥
+distributor_url       = https://github.com/cczhao12/sunplug
+helpurl               = https://github.com/cczhao12/sunplug
+os_min_version        = 1.2.0401
+ctl_stop              = true
+checkport             = false
+desktop_uidir         = ui
+desktop_applaunchname = sunplug.main
+micro_app             = true

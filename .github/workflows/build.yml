@@ -1,0 +1,41 @@
+name: build-fpk
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Go build + FPK package
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+
+      - name: gofmt / go vet
+        run: |
+          unformatted="$(gofmt -l .)"
+          [ -z "${unformatted}" ] || { echo "unformatted:"; echo "${unformatted}"; exit 1; }
+          go vet ./...
+
+      - name: build FPK
+        run: bash scripts/build.sh "0.1.${{ github.run_number }}" amd64
+
+      - name: checksums
+        run: sha256sum build/*.fpk | tee build/SHA256SUMS.txt
+
+      - name: upload FPK
+        uses: actions/upload-artifact@v4
+        with:
+          name: sunplug-fpk
+          path: |
+            build/*.fpk
+            build/SHA256SUMS.txt
+          retention-days: 14

@@ -1,0 +1,8 @@
+build/
+data/
+*.fpk
+sunplug-test
+sunplug-test2
+run.log
+run2.log
+data2/

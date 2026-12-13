@@ -1,0 +1,15 @@
+{
+    ".url": {
+        "sunplug.main": {
+            "title": "插座控制",
+            "icon": "images/icon_{0}.png",
+            "type": "iframe",
+            "protocol": "",
+            "gatewayPrefix": "/app/sunplug",
+            "gatewaySocket": "app.sock",
+            "url": "/app/sunplug/",
+            "allUsers": false,
+            "control": { "accessPerm": "readonly" }
+        }
+    }
+}

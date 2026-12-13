@@ -1,0 +1,23 @@
+#!/bin/bash
+# 卸载后执行；卸载向导（wizard/uninstall）里选了“删除”时清空数据目录，默认保留。
+# 数据目录对应用用户可写，root 不进去删：降权后再删，root 最后只 rmdir 空目录（不跟随符号链接）。
+
+log() {
+    [ -n "${TRIM_TEMP_LOGFILE}" ] && echo "$1" >> "${TRIM_TEMP_LOGFILE}"
+}
+
+[ "${wizard_delete_data}" = "delete" ] || exit 0
+
+case "${TRIM_PKGVAR}" in
+    /vol*/@appdata/*) ;;
+    *) log "数据目录路径异常，未删除：${TRIM_PKGVAR}"; exit 0 ;;
+esac
+[ -d "${TRIM_PKGVAR}" ] && [ ! -L "${TRIM_PKGVAR}" ] || exit 0
+
+if [ -n "${TRIM_USERNAME}" ] && [ -n "${TRIM_GROUPNAME}" ] && command -v setpriv >/dev/null 2>&1; then
+    setpriv --reuid="${TRIM_USERNAME}" --regid="${TRIM_GROUPNAME}" --init-groups \
+        --inh-caps=-all --bounding-set=-all --no-new-privs \
+        find "${TRIM_PKGVAR}" -xdev -mindepth 1 -delete 2>/dev/null
+fi
+rmdir "${TRIM_PKGVAR}" 2>/dev/null || log "数据目录没有完全删除：${TRIM_PKGVAR}"
+exit 0

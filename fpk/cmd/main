@@ -1,0 +1,135 @@
+#!/bin/bash
+# 由 fnOS 应用中心调用：main start | stop | status
+#   start 成功 0、失败 1（原因写入 TRIM_TEMP_LOGFILE，显示给用户）；stop 成功 0；status 运行中 0、未运行 3
+#
+# 以 root 执行（run-as=root）只为监听 1024 以下端口：
+# - fnOS 的 privilege 不支持 capabilities，也没有 setcap/runuser，所以用 setpriv 降权为应用用户，
+#   只留 net_bind_service 并设 no-new-privs；没有 setpriv 就报错，绝不退回 root。
+# - TRIM_PKGVAR、TRIM_APPDEST、TRIM_PKGMETA 对应用用户可写，root 不读写其中的文件（防符号链接、伪造 PID）：
+#   日志由降权后的进程打开；不用 PID 文件，按“应用用户 + 精确命令行”找进程。唯一例外是 fix_owner。
+
+BIN="${TRIM_APPDEST}/bin/sunplug"
+SOCKET="${TRIM_APPDEST}/app.sock"
+LOG_FILE="${TRIM_PKGVAR}/sunplug.log"
+
+fail() {
+    echo "$1" >> "${TRIM_TEMP_LOGFILE}"
+    exit 1
+}
+
+# 不能用 -x（要求整条命令行完全相等）：本应用的进程带参数（run/core/admin），
+# 只匹配监督进程本身 <BIN> run，或早期无参数直接跑的 <BIN>。
+pids() {
+    pgrep -u "${TRIM_USERNAME}" -f "^${BIN}( run)?$" 2>/dev/null || true
+}
+
+# 本应用的**全部**进程（run + core + admin）。停止与孤儿清理必须按这个集合杀，
+# 只杀 run 会留下 core/admin（现场因此叠过 4 套）。
+all_pids() {
+    pgrep -u "${TRIM_USERNAME}" -f "^${BIN}( run| core| admin)?$" 2>/dev/null || true
+}
+
+status() {
+    [ -n "$(pids)" ]
+}
+
+# 保留数据重装后，fnOS 会把数据目录里的条目属主改成 root，应用用户读不了，只能由 root 改回。
+# 只在进程未运行时调用；find 不跟随符号链接，-xdev 不跨文件系统；-depth 先改条目再改目录（目录仍属 root，应用用户动不了）；
+# -execdir + chown -h 在条目所在目录按名字改，不经过可能被替换的上层路径。
+fix_owner() {
+    case "${TRIM_PKGVAR}" in
+        /vol*/@appdata/*) ;;
+        *) return 0 ;;
+    esac
+    [ -d "${TRIM_PKGVAR}" ] && [ ! -L "${TRIM_PKGVAR}" ] || return 0
+    find "${TRIM_PKGVAR}" -xdev -depth -mindepth 1 -user 0 \
+        -execdir chown -h "${TRIM_USERNAME}:${TRIM_GROUPNAME}" {} + 2>/dev/null
+    return 0
+}
+
+start_process() {
+    if status; then
+        return 0
+    fi
+    # 没有监督进程、却还有 core/admin 残留：上一轮被强杀（平台 kill 或 OOM）留下的孤儿。
+    # 直接起新的会和它们抢 app.sock / 端口，先把残留清干净。
+    local orphans
+    orphans=$(all_pids)
+    if [ -n "${orphans}" ]; then
+        echo "清理上一轮残留进程：$(echo ${orphans} | tr '\n' ' ')"
+        kill -TERM ${orphans} 2>/dev/null
+        sleep 2
+        orphans=$(all_pids)
+        [ -n "${orphans}" ] && kill -KILL ${orphans} 2>/dev/null
+        sleep 1
+    fi
+    [ -x "${BIN}" ] || fail "找不到程序文件：${BIN}"
+    [ "$(id -u)" = "0" ] || fail "cmd/main 需要以 root 执行（检查 config/privilege）"
+    command -v setpriv >/dev/null 2>&1 || fail "系统缺少 setpriv，无法以应用用户身份运行"
+    [ -n "${TRIM_USERNAME}" ] && [ -n "${TRIM_GROUPNAME}" ] || fail "缺少 TRIM_USERNAME 或 TRIM_GROUPNAME"
+
+    fix_owner
+
+    # rm 不跟随符号链接，root 删这里是安全的。
+    rm -f "${TRIM_PKGVAR}/app.pid" "${TRIM_PKGMETA}/app.pid"
+    [ -O "${LOG_FILE}" ] && rm -f "${LOG_FILE}"
+
+    # 由降权后的 sh 打开日志再 exec，root 不碰日志；HOME 只设环境变量（Caddy 包初始化时就读 HOME），目录由程序自己创建。
+    HOME="${TRIM_PKGVAR}/home" setpriv --reuid="${TRIM_USERNAME}" --regid="${TRIM_GROUPNAME}" --init-groups \
+        --inh-caps=-all,+net_bind_service --ambient-caps=-all,+net_bind_service \
+        --bounding-set=-all,+net_bind_service --no-new-privs \
+        /bin/sh -c 'exec "$0" "$1" >>"$2" 2>&1' "${BIN}" run "${LOG_FILE}" </dev/null &
+
+    local count=0
+    while [ $count -lt 10 ]; do
+        sleep 1
+        [ -S "${SOCKET}" ] && status && return 0
+        status || fail "程序启动后立即退出，详见 ${LOG_FILE}"
+        count=$((count + 1))
+    done
+    stop_process
+    fail "等待 ${SOCKET} 超时，详见 ${LOG_FILE}"
+}
+
+stop_process() {
+    local p
+    p=$(all_pids)
+    [ -n "${p}" ] || return 0
+    # 先 TERM 整组（run 会带着 core/admin 优雅退出），再把漏掉的补刀
+    kill -TERM ${p} 2>/dev/null
+    local count=0
+    while [ -n "$(all_pids)" ] && [ $count -lt 10 ]; do
+        sleep 1
+        count=$((count + 1))
+    done
+    p=$(all_pids)
+    if [ -n "${p}" ]; then
+        kill -KILL ${p} 2>/dev/null
+        sleep 1
+    fi
+    # 最后确认：还有残留就写进日志，便于现场排障
+    p=$(all_pids)
+    if [ -n "${p}" ]; then
+        echo "警告：仍有进程未退出：$(echo ${p} | tr '\n' ' ')" >> "${TRIM_TEMP_LOGFILE}" 2>/dev/null
+    fi
+    return 0
+}
+
+case $1 in
+start)
+    start_process
+    ;;
+stop)
+    stop_process
+    ;;
+status)
+    if status; then
+        exit 0
+    else
+        exit 3
+    fi
+    ;;
+*)
+    exit 1
+    ;;
+esac
