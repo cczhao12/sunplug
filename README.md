@@ -43,15 +43,24 @@
 - 请求进行中忽略 5 秒轮询的旧倒计时，避免把新设置覆盖掉；
 - 点“刷新”不会回到最初设定值；到 0 后显示“无进行中的倒计时”。
 
+## 断电记忆
+
+设置页和主卡片显示断电记忆状态（只读）：
+
+- `get_plug_info.def_stat = 0` → 关闭
+- `get_plug_info.def_stat = 2` → 开启
+
+设置本身需要 Oray 开放平台 `app_key`/签名，当前应用没有该凭据，所以不提供控制开关。
+
 ## 本地构建
 
 需要 Go 1.23+ 和 `fnpack`（脚本会自动下载到 `build/fnpack`）：
 
 ```sh
-bash scripts/build.sh 0.1.19 amd64
+bash scripts/build.sh 0.1.20 amd64
 ```
 
-产物：`build/sunplug_0.1.19_x86.fpk`。
+产物：`build/sunplug_0.1.20_x86.fpk`。
 
 ## GitHub Actions
 

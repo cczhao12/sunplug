@@ -20,6 +20,11 @@
   };
 
   function pad(n) { return String(n).padStart(2, "0"); }
+  function defStatText(v) {
+    if (Number(v) === 2) return "开启";
+    if (Number(v) === 0) return "关闭";
+    return "未知";
+  }
   function num(v, d = 2) {
     const n = Number(v || 0);
     return n.toLocaleString("zh-CN", { minimumFractionDigits: d, maximumFractionDigits: d });
@@ -187,6 +192,8 @@
       banner("");
     }
 
+    const mem = $("#powerMemoryHint");
+    if (mem) mem.textContent = `断电记忆：${defStatText(s.def_stat)}`;
     if (!state.countdownBusy) applyCountdown(s.countdown);
     renderCountdown();
   }
@@ -628,6 +635,7 @@
       $("#cfgBaseline").value = c.baseline_kwh || 0;
       $("#cfgInterval").value = c.poll_interval || 10;
       $("#cfgLed").checked = c.led === true;
+      $("#cfgPowerMemory").textContent = defStatText(c.def_stat);
     } catch (e) {
       $("#settingsMsg").textContent = e.message;
     }

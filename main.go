@@ -528,12 +528,12 @@ func (c *cloudClient) info() (map[string]any, error) {
 	return c.call("get_plug_info", nil)
 }
 
-func (c *cloudClient) led() (bool, error) {
+func (c *cloudClient) ledAndPower() (bool, int, error) {
 	m, err := c.info()
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
-	return int(num(m["led_ind"])) == 1, nil
+	return int(num(m["led_ind"])) == 1, int(num(m["def_stat"])), nil
 }
 
 func (c *cloudClient) setLED(on bool) error {
@@ -1180,6 +1180,7 @@ type pollState struct {
 	On            *bool   `json:"on"`
 	Syncing       bool    `json:"syncing"`
 	LED           *bool   `json:"led"`
+	DefStat       *int    `json:"def_stat"`
 	PowerW        float64 `json:"power_w"`
 	VoltageV      float64 `json:"voltage_v"`
 	CurrentA      float64 `json:"current_a"`
@@ -1491,6 +1492,13 @@ func (p *poller) setLED(on bool) {
 	p.mu.Unlock()
 }
 
+func (p *poller) setPowerMemory(v int) {
+	p.mu.Lock()
+	x := v
+	p.state.DefStat = &x
+	p.mu.Unlock()
+}
+
 func (p *poller) ledDue(d time.Duration) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -1649,8 +1657,9 @@ func (p *poller) run() {
 			}
 		}
 		if p.ledDue(30 * time.Second) {
-			if led, err := p.c.led(); err == nil {
+			if led, def, err := p.c.ledAndPower(); err == nil {
 				p.acceptLED(led)
+				p.setPowerMemory(def)
 			} else {
 				p.touchLED()
 			}
@@ -1882,6 +1891,7 @@ func (s *appServer) api(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, 200, map[string]any{
 			"online": st.Online, "on": st.On, "syncing": st.Syncing,
 			"led":       st.LED,
+			"def_stat":  st.DefStat,
 			"power_w":   round3(st.PowerW),
 			"voltage_v": round3(st.VoltageV), "current_a": round3(st.CurrentA),
 			"last_update": st.LastUpdate, "error": st.Error,
@@ -1935,7 +1945,7 @@ func (s *appServer) api(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, 200, map[string]any{
 			"name": name, "model": modelName, "sn": maskSN(sn()),
 			"poll_interval": s.poll.getInterval(), "baseline_kwh": round3(baseline),
-			"led": s.poll.snapshot().LED,
+			"led": s.poll.snapshot().LED, "def_stat": s.poll.snapshot().DefStat,
 		})
 	default:
 		s.writeJSON(w, 404, map[string]any{"error": "not found"})
