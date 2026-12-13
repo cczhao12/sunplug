@@ -1,6 +1,6 @@
 # SunPlug Lite
 
-向日葵 **C2-BLE-V3** 插座的 fnOS 原生控制页：开关、实时功率/电压/电流、今日/本周/本月/上月/累计用电、按日/按小时曲线、定时器、倒计时。
+向日葵 **C2-BLE-V3** 插座的 fnOS 原生控制页：开关、实时功率/电压/电流、今日/本周/本月/上月/累计用电、按日/按小时曲线、定时器、倒计时、**LED 指示灯开关**。
 
 **不需要 Docker**。Go 静态二进制 + fnOS FPK，从桌面 iframe 打开，进程只监听 `app.sock`，不占端口。
 
@@ -25,15 +25,23 @@
 程序会自动用 `refresh_token` 调
 `POST https://auth-v2.oray.com/authorize/refreshing`（`X-ClientID: kwqlei7e9o5SvHGLNoCW`）续期，并轮换 token；正常情况下不需要再登录。
 
+## LED 指示灯
+
+设置页有「LED 指示灯」开关：
+
+- 读取：`get_plug_info.led_ind`（1/0）；
+- 设置：`set_plug_led&enabled=0/1`；
+- UI 先乐观切换，poller 每 30 秒回读一次；失败会恢复原状态。
+
 ## 本地构建
 
 需要 Go 1.23+ 和 `fnpack`（脚本会自动下载到 `build/fnpack`）：
 
 ```sh
-bash scripts/build.sh 0.1.0 amd64
+bash scripts/build.sh 0.1.5 amd64
 ```
 
-产物：`build/sunplug_0.1.0_x86.fpk`。
+产物：`build/sunplug_0.1.5_x86.fpk`。
 
 ## GitHub Actions
 
@@ -47,9 +55,11 @@ push 到 `main` 或手动触发 `build-fpk`，会：
 ## 数据与安全
 
 - 数据目录：`${TRIM_PKGVAR}`（通常 `/vol1/@appdata/sunplug`）
-  - `store.json`：配置、7 天采样、小时电量（600）
+  - `store.json`：配置、最近 90 天小时电量、`total_wh` 累计（600）
   - `token.json`：Oray token（600）
   - `initial_password.txt`：仅在未设置 `SUNPLUG_NO_AUTH=1` 直接运行二进制时生成
+- 落盘策略：**只在电量有变化时写**，最多每 **30 分钟**一次；插座关着/0 W 时 `store.json` 不写。正常退出会刷盘；硬崩溃最多丢 30 分钟电量。90 天前的小时桶会裁剪，`total_wh` 保留累计。
+- 稳态写入：约 **3.2 MB/天**（90 天小时桶 ~65 KB × 48 次/天；token 另计 ~0.05–0.15 MB/天），远低于 8 MB/天。所有应用数据都在 `/vol1`，不写 fnOS 系统分区。
 - FPK 版由 fnOS 应用访问权限控制，不设应用密码；Docker 版仍使用访问密码（PBKDF2-SHA256 + HttpOnly cookie）。
 - SN 只显示前后 4 位；日志不打印 token/密码。
 - FPK 以 `run-as=root` 启动 `cmd/main`，随即 `setpriv` 降权到应用用户；进程只写 `TRIM_PKGVAR`，只监听 `TRIM_APPDEST/app.sock`。
@@ -59,3 +69,6 @@ push 到 `main` 或手动触发 `build-fpk`，会：
 - 云端控制；断网不可用（官方 App 同样）。
 - 定时器 `repeat` 位序按 **bit0=周日 … bit6=周六** 推断；若实际动作星期不符，改 `web/app.js` 的位序。
 - 统计从部署开始，本地 10 秒采样积分；可在设置里填“累计基线 kWh”。
+- 小时曲线保留最近 90 天；更早的只计入 `total_wh` 累计，不再逐日展示。
+- 硬崩溃（断电/强杀）最多丢 30 分钟电量；正常停止/升级会 `Save()` 刷盘。
+- LED 开关依赖设备固件支持 `set_plug_led`；若某型号不响应，界面会显示失败并恢复原状态。

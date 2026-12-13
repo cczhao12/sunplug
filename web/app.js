@@ -456,6 +456,7 @@
       $("#cfgName").value = c.name || "";
       $("#cfgBaseline").value = c.baseline_kwh || 0;
       $("#cfgInterval").value = c.poll_interval || 10;
+      $("#cfgLed").checked = c.led === true;
     } catch (e) {
       $("#settingsMsg").textContent = e.message;
     }
@@ -581,6 +582,16 @@
   $("#settingsBtn").addEventListener("click", openSettings);
   $("#closeSettings").addEventListener("click", () => $("#settings").classList.add("hidden"));
   $("#saveConfig").addEventListener("click", saveConfig);
+  $("#cfgLed").addEventListener("change", async (e) => {
+    try {
+      await api("api/led", { method: "POST", body: { on: e.target.checked } });
+      $("#settingsMsg").textContent = e.target.checked ? "LED 已开启" : "LED 已关闭";
+      await loadState();
+    } catch (err) {
+      e.target.checked = !e.target.checked;
+      $("#settingsMsg").textContent = `LED 设置失败：${err.message}`;
+    }
+  });
   $("#importToken").addEventListener("click", importToken);
   $("#logoutBtn").addEventListener("click", logout);
   $("#settings").addEventListener("click", (e) => {

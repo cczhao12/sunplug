@@ -390,6 +390,27 @@ func (c *cloudClient) commandStatus(on bool) error {
 	return err
 }
 
+func (c *cloudClient) info() (map[string]any, error) {
+	return c.call("get_plug_info", nil)
+}
+
+func (c *cloudClient) led() (bool, error) {
+	m, err := c.info()
+	if err != nil {
+		return false, err
+	}
+	return int(num(m["led_ind"])) == 1, nil
+}
+
+func (c *cloudClient) setLED(on bool) error {
+	v := "0"
+	if on {
+		v = "1"
+	}
+	_, err := c.call("set_plug_led", url.Values{"enabled": {v}})
+	return err
+}
+
 func (c *cloudClient) timers() ([]timerItem, error) {
 	m, err := c.call("plug_timer_get", url.Values{"index": {"0"}})
 	if err != nil {
@@ -510,6 +531,7 @@ type storeData struct {
 	LastTS        int64              `json:"last_ts"`
 	LastPower     float64            `json:"last_power"`
 	LegacySamples []sample           `json:"samples,omitempty"` // read old 0.1.x stores, never written
+	TotalWh       float64            `json:"total_wh"`
 	Hours         map[string]float64 `json:"hours"`
 	Name          string             `json:"name"`
 	Baseline      float64            `json:"baseline_kwh"`
@@ -519,11 +541,10 @@ type storeData struct {
 }
 
 type store struct {
-	mu          sync.Mutex
-	path        string
-	data        storeData
-	lastSave    time.Time
-	lastHourKey string
+	mu       sync.Mutex
+	path     string
+	data     storeData
+	lastSave time.Time
 }
 
 func newStore(path string) *store {
@@ -540,11 +561,15 @@ func newStore(path string) *store {
 		s.data.LastPower = last.Power
 		s.data.LegacySamples = nil
 	}
-	if s.data.LastTS > 0 {
-		s.lastHourKey = time.Unix(s.data.LastTS, 0).In(loc).Format("2006-01-02T15")
-	}
 	if s.data.Hours == nil {
 		s.data.Hours = map[string]float64{}
+	}
+	if s.data.TotalWh == 0 && len(s.data.Hours) > 0 {
+		var total float64
+		for _, v := range s.data.Hours {
+			total += v
+		}
+		s.data.TotalWh = total
 	}
 	if s.data.PollInterval < 5 || s.data.PollInterval > 120 {
 		s.data.PollInterval = 10
@@ -575,6 +600,7 @@ func (s *store) saveLocked() {
 func (s *store) addSample(ts int64, power float64, interval int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	energyChanged := false
 	if s.data.LastTS > 0 {
 		dt := ts - s.data.LastTS
 		maxDT := int64(interval * 3)
@@ -583,21 +609,34 @@ func (s *store) addSample(ts int64, power float64, interval int) {
 		}
 		if dt > 0 && dt <= maxDT {
 			wh := (s.data.LastPower + power) / 2 * float64(dt) / 3600
-			key := time.Unix(ts, 0).In(loc).Format("2006-01-02T15")
-			s.data.Hours[key] += wh
+			if wh > 0 {
+				key := time.Unix(ts, 0).In(loc).Format("2006-01-02T15")
+				s.data.Hours[key] += wh
+				s.data.TotalWh += wh
+				energyChanged = true
+			}
 		}
 	}
 	s.data.LastTS = ts
 	s.data.LastPower = power
 
-	// Keep the JSON small and write it at most every 5 minutes (plus on hour
-	// rollover). A crash loses at most five minutes of energy, which is a good
-	// trade against rewriting the file every 10 seconds.
-	key := time.Unix(ts, 0).In(loc).Format("2006-01-02T15")
-	if key != s.lastHourKey || time.Since(s.lastSave) >= 5*time.Minute {
+	// Write only when energy actually changed, at most every 30 minutes.
+	// A plug that is off / drawing 0 W causes zero store writes. A hard crash
+	// loses at most 30 minutes of energy; normal shutdown calls Save().
+	if energyChanged && time.Since(s.lastSave) >= 30*time.Minute {
+		s.pruneHoursLocked(time.Now())
 		s.saveLocked()
 		s.lastSave = time.Now()
-		s.lastHourKey = key
+	}
+}
+
+func (s *store) pruneHoursLocked(now time.Time) {
+	cutoff := now.In(loc).AddDate(0, 0, -90)
+	for key := range s.data.Hours {
+		t, err := time.ParseInLocation("2006-01-02T15", key, loc)
+		if err == nil && t.Before(cutoff) {
+			delete(s.data.Hours, key)
+		}
 	}
 }
 
@@ -605,6 +644,7 @@ func (s *store) addSample(ts int64, power float64, interval int) {
 func (s *store) Save() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.pruneHoursLocked(time.Now())
 	s.saveLocked()
 	s.lastSave = time.Now()
 }
@@ -645,13 +685,13 @@ func (s *store) stats() map[string]any {
 	month := time.Date(today.Year(), today.Month(), 1, 0, 0, 0, 0, loc)
 	lastMonth := month.AddDate(0, -1, 0)
 	baseline := s.data.Baseline
-	total := baseline + s.sumSince(time.Unix(0, 0).In(loc))
+	total := baseline + s.data.TotalWh/1000
 	return map[string]any{
 		"today_kwh":     round3(s.sumSince(today) / 1000),
 		"week_kwh":      round3(s.sumSince(week) / 1000),
 		"month_kwh":     round3(s.sumSince(month) / 1000),
 		"lastmonth_kwh": round3(s.sumBetween(lastMonth, month) / 1000),
-		"total_kwh":     round3(total / 1000),
+		"total_kwh":     round3(total),
 		"baseline_kwh":  round3(baseline),
 		"updated":       time.Now().Unix(),
 	}
@@ -780,6 +820,7 @@ type pollState struct {
 	Online        bool    `json:"online"`
 	On            *bool   `json:"on"`
 	Syncing       bool    `json:"syncing"`
+	LED           *bool   `json:"led"`
 	PowerW        float64 `json:"power_w"`
 	VoltageV      float64 `json:"voltage_v"`
 	CurrentA      float64 `json:"current_a"`
@@ -801,6 +842,7 @@ type poller struct {
 	lastCmd    time.Time
 	syncTarget *bool
 	syncSince  time.Time
+	ledTS      time.Time
 }
 
 func (p *poller) setInterval(v int) {
@@ -884,6 +926,13 @@ func (p *poller) setCommandError(err error) {
 	p.state.Syncing = false
 	p.state.Error = "指令失败: " + err.Error()
 	p.syncTarget = nil
+	p.mu.Unlock()
+}
+
+func (p *poller) setLED(on bool) {
+	p.mu.Lock()
+	v := on
+	p.state.LED = &v
 	p.mu.Unlock()
 }
 
@@ -1010,6 +1059,12 @@ func (p *poller) run() {
 			if cd, err := p.c.countdown(); err == nil {
 				p.setCountdown(cd)
 			}
+		}
+		if time.Since(p.ledTS) >= 30*time.Second {
+			if led, err := p.c.led(); err == nil {
+				p.setLED(led)
+			}
+			p.ledTS = time.Now()
 		}
 		select {
 		case <-time.After(time.Duration(p.interval) * time.Second):
@@ -1196,7 +1251,7 @@ func (s *appServer) api(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost {
 		switch path {
 		case "/api/toggle", "/api/timers", "/api/timers/delete",
-			"/api/countdown", "/api/countdown/delete", "/api/config", "/api/token":
+			"/api/countdown", "/api/countdown/delete", "/api/config", "/api/led", "/api/token":
 			s.apiPost(w, r, path)
 			return
 		}
@@ -1207,6 +1262,7 @@ func (s *appServer) api(w http.ResponseWriter, r *http.Request) {
 		cd := s.poll.getCountdown()
 		s.writeJSON(w, 200, map[string]any{
 			"online": st.Online, "on": st.On, "syncing": st.Syncing,
+			"led":       st.LED,
 			"power_w":   round3(st.PowerW),
 			"voltage_v": round3(st.VoltageV), "current_a": round3(st.CurrentA),
 			"last_update": st.LastUpdate, "error": st.Error,
@@ -1251,6 +1307,7 @@ func (s *appServer) api(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, 200, map[string]any{
 			"name": s.st.data.Name, "model": modelName, "sn": maskSN(sn()),
 			"poll_interval": s.poll.interval, "baseline_kwh": round3(s.st.data.Baseline),
+			"led": s.poll.snapshot().LED,
 		})
 	default:
 		s.writeJSON(w, 404, map[string]any{"error": "not found"})
@@ -1341,6 +1398,15 @@ func (s *appServer) apiPost(w http.ResponseWriter, r *http.Request, path string)
 		}
 		s.poll.setCountdown(cd)
 		s.writeJSON(w, 200, map[string]any{"ok": true, "count": cd.Count, "total": cd.Total, "action": cd.Action, "raw": cd.Raw})
+	case "/api/led":
+		m := s.readJSON(r)
+		on, _ := m["on"].(bool)
+		if err := s.cloud.setLED(on); err != nil {
+			s.cloudErr(w, err)
+			return
+		}
+		s.poll.setLED(on)
+		s.writeJSON(w, 200, map[string]any{"ok": true, "led": on})
 	case "/api/config":
 		m := s.readJSON(r)
 		s.st.mu.Lock()
