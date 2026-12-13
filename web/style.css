@@ -216,12 +216,15 @@ button.small { background: transparent; border: 1px solid var(--line); color: va
    force them to fit the card instead of overflowing to the right. */
 input, select, textarea { box-sizing: border-box; max-width: 100%; }
 #timerForm label { width: 100%; max-width: 100%; }
+.field-fit {
+  display: flex; width: 100%; max-width: 100%; min-width: 0; overflow: hidden;
+}
 #timerTime {
-  display: block;
-  width: 100%;
-  max-width: 100%;
-  min-width: 0;
-  box-sizing: border-box;
-  font-size: 16px;
+  display: block; flex: 1 1 0; width: 0; max-width: 100%; min-width: 0;
+  box-sizing: border-box; height: 44px; padding: 0 10px; font-size: 16px;
+}
+#timerAction {
+  width: 100%; max-width: 100%; min-width: 0; box-sizing: border-box;
+  height: 44px; padding: 0 10px; font-size: 16px;
 }
 input[type="time"] { min-width: 0; }
