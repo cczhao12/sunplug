@@ -8,6 +8,7 @@
     mode: "day",
     authRequired: true,
     timers: [],
+    timerBusy: false,
     cd: null,          // { remain, at, total, action }：at 是客户端时间锚点
     cdShown: 0,        // 已展示到的最小秒数，保证数字只减不增
     cdFired: false,    // 这一段倒计时是否已做过“到点”处理
@@ -351,6 +352,7 @@
   }
 
   async function loadTimers() {
+    if (state.timerBusy) return;
     try {
       const r = await api("api/timers");
       state.timers = r.items || [];
@@ -374,16 +376,18 @@
       const mm = pad(mins % 60);
       const enabled = Number(t.enabled) === 1;
       const action = Number(t.action) === 1 ? "开启" : "关闭";
+      const pending = String(t.timer_id).startsWith("pending-");
+      const actions = pending
+        ? `<span class="muted small">同步中…</span>`
+        : `<button data-act="state">${enabled ? "停用" : "启用"}</button>
+           <button data-act="del">删除</button>`;
       return `<div class="timer-item ${enabled ? "" : "disabled"}" data-id="${esc(t.timer_id)}">
         <div class="timer-time">${hh}:${mm}</div>
         <div class="timer-meta">
           <div>${esc(daysLabel(t.repeat))} · ${action}</div>
           <div class="muted">${enabled ? "启用中" : "已停用"}</div>
         </div>
-        <div class="timer-actions">
-          <button data-act="state">${enabled ? "停用" : "启用"}</button>
-          <button data-act="del">删除</button>
-        </div>
+        <div class="timer-actions">${actions}</div>
       </div>`;
     }).join("");
   }
@@ -397,26 +401,37 @@
     document.querySelectorAll("#timerDays input:checked").forEach((el) => {
       mask |= 1 << Number(el.dataset.bit);
     });
+    if (!mask) {
+      banner("至少选择一天", true);
+      return;
+    }
     const action = Number($("#timerAction").value);
     const enabled = $("#timerEnabled").checked;
+    const pendingId = `pending-${Date.now()}`;
+    state.timers = [...state.timers, {
+      timer_id: pendingId, time: hh * 60 + mm, repeat: mask, action,
+      enabled: enabled ? 1 : 0,
+    }];
+    renderTimers();
+    $("#timerForm").classList.add("hidden");
+    $("#addTimerBtn").classList.remove("hidden");
+    state.timerBusy = true;
     try {
       const r = await api("api/timers", {
         method: "POST",
         body: { time: hh * 60 + mm, repeat: mask, action, enabled },
       });
-      state.timers = r.items || [];
+      const idx = state.timers.findIndex((x) => String(x.timer_id) === pendingId);
+      if (idx >= 0 && r.item) state.timers[idx] = r.item;
       renderTimers();
-      $("#timerForm").classList.add("hidden");
-      $("#addTimerBtn").classList.remove("hidden");
-      if (r.pending) {
-        banner(r.message || "已创建，云端同步中…");
-        setTimeout(loadTimers, 1500);
-        setTimeout(loadTimers, 3500);
-      } else {
-        banner("");
-      }
+      banner("");
     } catch (err) {
+      state.timers = state.timers.filter((x) => String(x.timer_id) !== pendingId);
+      renderTimers();
       banner(`添加定时失败：${err.message}`, true);
+    } finally {
+      state.timerBusy = false;
+      setTimeout(loadTimers, 800);
     }
   }
 
@@ -425,42 +440,51 @@
     if (!btn) return;
     const item = btn.closest(".timer-item");
     const id = item?.dataset.id;
-    if (!id) return;
+    if (!id || id.startsWith("pending-")) return;
+    const idx = state.timers.findIndex((x) => String(x.timer_id) === String(id));
+    if (idx < 0) return;
     const act = btn.dataset.act;
-    const cur = state.timers.find((t) => String(t.timer_id) === String(id));
-    btn.disabled = true;
-    try {
-      if (act === "del") {
-        const r = await api("api/timers/delete", { method: "POST", body: { timer_id: id } });
-        state.timers = r.items || [];
+    if (act === "del") {
+      const removed = state.timers[idx];
+      state.timers.splice(idx, 1);
+      renderTimers();
+      state.timerBusy = true;
+      try {
+        await api("api/timers/delete", { method: "POST", body: { timer_id: id } });
+        banner("");
+      } catch (err) {
+        state.timers.splice(idx, 0, removed);
         renderTimers();
-        banner(r.pending ? (r.message || "已提交删除，云端同步中…") : "");
-      } else {
-        const enabled = !(cur && Number(cur.enabled) === 1);
-        const r = await api("api/timers/state", { method: "POST", body: { timer_id: id, enabled } });
-        state.timers = r.items || [];
-        renderTimers();
-        banner(r.pending ? (r.message || "已提交，云端同步中…") : "");
+        banner(`删除定时失败：${err.message}`, true);
+      } finally {
+        state.timerBusy = false;
+        setTimeout(loadTimers, 800);
       }
-      watchTimerChange(act === "del" ? null : id);
-    } catch (err) {
-      banner(`${act === "del" ? "删除" : "切换"}定时失败：${err.message}`, true);
-    } finally {
-      btn.disabled = false;
+      return;
     }
-  }
-
-  // 云端写后同步慢，别让用户干等：后台拉几次，稳定了就把提示收掉
-  function watchTimerChange(id) {
-    let n = 0;
-    const tick = async () => {
-      n += 1;
-      await loadTimers();
-      const gone = id && !state.timers.some((t) => String(t.timer_id) === String(id));
-      if (gone || n >= 8) { banner(""); return; }
-      setTimeout(tick, n < 4 ? 700 : 1500);
-    };
-    setTimeout(tick, 700);
+    if (act === "state") {
+      const cur = state.timers[idx];
+      const old = cur.enabled;
+      const target = !(Number(old) === 1);
+      cur.enabled = target ? 1 : 0;
+      renderTimers();
+      state.timerBusy = true;
+      try {
+        const r = await api("api/timers/state", {
+          method: "POST", body: { timer_id: id, enabled: target },
+        });
+        if (r.timer_id) cur.timer_id = r.timer_id;
+        renderTimers();
+        banner("");
+      } catch (err) {
+        cur.enabled = old;
+        renderTimers();
+        banner(`切换定时失败：${err.message}`, true);
+      } finally {
+        state.timerBusy = false;
+        setTimeout(loadTimers, 800);
+      }
+    }
   }
 
   async function loadCountdown() {

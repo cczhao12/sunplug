@@ -532,7 +532,7 @@ func (c *cloudClient) addTimer(timeMin, repeat, action int, enabled bool) (any, 
 		en = 1
 	}
 	payload, _ := json.Marshal(map[string]int{
-		"time": timeMin % 1440, "repeat": repeat & 127, "enable": en, "action": action,
+		"time": timeMin % 1440, "repeat": repeat & 127, "enabled": en, "action": action,
 	})
 	m, err := c.call("plug_timer_add", url.Values{
 		"index": {"0"},
@@ -681,60 +681,82 @@ func (s *appServer) retryTimerFix(sid, kind string, enabled bool) {
 	}
 }
 
-// delTimer 删除定时器。固件只允许删 time=0 的条目，所以顺序是：
-// 先把 time 清零（timerJSON 形态）→ 短暂等待清单同步 → 反复尝试删除。
-// 全部试完仍未成功则返回 pending=true，由后台重试，前端不用干等。
+// delTimer 直接删。旧固件对停用条目可能返回 result=9，才做一次受控的
+// enable→delete；若仍失败则再停用，避免留下 00:00 生效规则。
 func (c *cloudClient) delTimer(id any) (bool, error) {
 	sid := idStr(id)
-	t, _, found, err := c.findTimer(sid)
-	if err != nil {
-		return false, err
-	}
-	if !found {
-		return false, nil
-	}
-	if t.Time != 0 {
-		if err := c.clearTimer(t); err != nil {
-			return false, &cloudError{"删除前置（清零时间）失败：" + err.Error()}
-		}
-		for _, d := range []time.Duration{300 * time.Millisecond, 500 * time.Millisecond, 800 * time.Millisecond} {
-			time.Sleep(d)
-			if cur, _, ok, _ := c.findTimer(sid); ok && cur.Time == 0 {
-				break
-			}
-		}
-	}
-	for _, d := range []time.Duration{0, 400 * time.Millisecond, 800 * time.Millisecond, 1200 * time.Millisecond} {
-		if d > 0 {
-			time.Sleep(d)
-		}
-		if _, e := c.call("plug_timer_del", url.Values{"index": {"0"}, "timer_id": {sid}}); e == nil {
+	var last error
+	for attempt := 0; attempt < 2; attempt++ {
+		_, err := c.call("plug_timer_del", url.Values{"index": {"0"}, "timer_id": {sid}})
+		if err == nil {
 			return false, nil
 		}
+		last = err
+		if !isResult9(err) {
+			return false, err
+		}
+		time.Sleep(300 * time.Millisecond)
 	}
-	return true, nil
+	if isResult9(last) {
+		// result=9 can also mean the id is already gone. Treat that as success.
+		if items, e := c.timers(); e == nil {
+			found := false
+			for _, it := range items {
+				if idStr(it.TimerID) == sid {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return false, nil
+			}
+		}
+		_, _ = c.call("plug_timer_set", url.Values{
+			"index": {"0"}, "timer_id": {sid}, "enabled": {"1"},
+		})
+		if _, err := c.call("plug_timer_del", url.Values{
+			"index": {"0"}, "timer_id": {sid},
+		}); err == nil {
+			return false, nil
+		}
+		_, _ = c.call("plug_timer_set", url.Values{
+			"index": {"0"}, "timer_id": {sid}, "enabled": {"0"},
+		})
+		return false, &cloudError{"定时器停用且云端拒绝删除；已尝试停用，请在官方 App 删除"}
+	}
+	return false, last
 }
 
 func (c *cloudClient) setTimerEnabled(id any, enabled bool) (bool, error) {
 	sid := idStr(id)
-	t, _, ok, err := c.findTimer(sid)
+	items, err := c.timers()
 	if err != nil {
 		return false, err
 	}
-	if !ok {
+	var found *timerItem
+	for i := range items {
+		if idStr(items[i].TimerID) == sid {
+			found = &items[i]
+			break
+		}
+	}
+	if found == nil {
 		return false, &cloudError{"定时器已不存在，请刷新列表"}
 	}
-	if err := c.rewriteTimer(t, enabled); err != nil {
-		return false, err
-	}
-	en := 0
-	if enabled {
-		en = 1
-	}
-	if c.verifyTimerWait(sid, t.Time, t.Repeat, en) == nil {
+	current := found.Enabled == 1
+	if current == enabled {
 		return false, nil
 	}
-	return true, nil // 已提交，等云端同步
+	// plug_timer_set 会把 time 重置为 00:00；删除 + 按原参数重新添加才能
+	// 保留时间。timer_id 会变，前端随后重新拉列表。
+	if _, err := c.delTimer(found.TimerID); err != nil {
+		return false, err
+	}
+	if _, err := c.addTimer(found.Time, found.Repeat, found.Action, enabled); err != nil {
+		_, _ = c.addTimer(found.Time, found.Repeat, found.Action, current)
+		return false, err
+	}
+	return false, nil
 }
 
 func (c *cloudClient) countdown() (countdownData, error) {
@@ -1928,12 +1950,12 @@ func (s *appServer) apiPost(w http.ResponseWriter, r *http.Request, path string)
 		}
 		rv, ok := m["repeat"]
 		if !ok {
-			s.badRequest(w, "repeat 必须是 0–127 的整数位掩码")
+			s.badRequest(w, "repeat 必须是 1–127 的整数位掩码（至少一天）")
 			return
 		}
 		rf, ok := rv.(float64)
-		if !ok || rf != math.Trunc(rf) || rf < 0 || rf > 127 {
-			s.badRequest(w, "repeat 必须是 0–127 的整数位掩码")
+		if !ok || rf != math.Trunc(rf) || rf < 1 || rf > 127 {
+			s.badRequest(w, "repeat 必须是 1–127 的整数位掩码（至少一天）")
 			return
 		}
 		av, ok := m["action"]
@@ -1969,25 +1991,15 @@ func (s *appServer) apiPost(w http.ResponseWriter, r *http.Request, path string)
 			s.cloudErr(w, err)
 			return
 		}
-		// 固件 add 之后默认是停用态，这里补提交一次启用，
-		// 否则新建完在列表里还是灰的，得再手动点一次。
-		if enabled {
-			if sid := idStr(id); sid != "" {
-				if t, _, ok, e := s.cloud.findTimer(sid); e == nil && ok {
-					if e := s.cloud.rewriteTimer(t, true); e != nil {
-						banner := "新建成功，但启用未提交：" + e.Error()
-						items, _ := s.cloud.timers()
-						s.poll.setTimers(items)
-						s.writeJSON(w, 202, map[string]any{"ok": true, "pending": true,
-							"message": banner, "timer_id": sid, "items": items})
-						return
-					}
-				}
-			}
-		}
 		items, _ := s.cloud.timers()
 		s.poll.setTimers(items)
-		s.writeJSON(w, 200, map[string]any{"ok": true, "timer_id": id, "items": items})
+		enInt := 0
+		if enabled {
+			enInt = 1
+		}
+		s.writeJSON(w, 200, map[string]any{"ok": true, "timer_id": id,
+			"item": map[string]any{"timer_id": id, "time": int(tf), "repeat": int(rf),
+				"action": action, "enabled": enInt}})
 	case "/api/timers/state":
 		m, ok := s.jsonBody(w, r)
 		if !ok {
