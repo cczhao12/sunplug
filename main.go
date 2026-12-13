@@ -381,23 +381,13 @@ func (c *cloudClient) electric() (electricData, error) {
 	}, nil
 }
 
-func (c *cloudClient) setStatus(on bool) (bool, error) {
+func (c *cloudClient) commandStatus(on bool) error {
 	st := "0"
 	if on {
 		st = "1"
 	}
-	if _, err := c.call("set_plug_status", url.Values{"index": {"0"}, "status": {st}}); err != nil {
-		return false, err
-	}
-	for i := 0; i < 4; i++ {
-		time.Sleep(350 * time.Millisecond)
-		got, err := c.status()
-		if err == nil && got == on {
-			return true, nil
-		}
-	}
-	got, err := c.status()
-	return got == on, err
+	_, err := c.call("set_plug_status", url.Values{"index": {"0"}, "status": {st}})
+	return err
 }
 
 func (c *cloudClient) timers() ([]timerItem, error) {
@@ -770,6 +760,7 @@ func (a *authData) valid(v string) bool {
 type pollState struct {
 	Online        bool    `json:"online"`
 	On            *bool   `json:"on"`
+	Syncing       bool    `json:"syncing"`
 	PowerW        float64 `json:"power_w"`
 	VoltageV      float64 `json:"voltage_v"`
 	CurrentA      float64 `json:"current_a"`
@@ -780,13 +771,17 @@ type pollState struct {
 }
 
 type poller struct {
-	mu       sync.Mutex
-	c        *cloudClient
-	st       *store
-	interval int
-	state    pollState
-	cd       countdownData
-	cdTS     time.Time
+	mu         sync.Mutex
+	c          *cloudClient
+	st         *store
+	interval   int
+	state      pollState
+	cd         countdownData
+	cdTS       time.Time
+	wakeCh     chan struct{}
+	lastCmd    time.Time
+	syncTarget *bool
+	syncSince  time.Time
 }
 
 func (p *poller) setInterval(v int) {
@@ -831,6 +826,48 @@ func (p *poller) clearAuth() {
 	p.mu.Unlock()
 }
 
+func (p *poller) wake() {
+	select {
+	case p.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (p *poller) applyOn(on bool, syncing bool) {
+	p.mu.Lock()
+	p.state.On = &on
+	p.state.Online = true
+	p.state.Syncing = syncing
+	p.state.LastUpdate = time.Now().Unix()
+	p.lastCmd = time.Now()
+	if syncing {
+		v := on
+		p.syncTarget = &v
+		p.syncSince = time.Now()
+		time.AfterFunc(2500*time.Millisecond, func() { p.clearSyncing(on) })
+	} else {
+		p.syncTarget = nil
+	}
+	p.mu.Unlock()
+}
+
+func (p *poller) clearSyncing(on bool) {
+	p.mu.Lock()
+	if p.state.Syncing && p.syncTarget != nil && *p.syncTarget == on {
+		p.state.Syncing = false
+		p.syncTarget = nil
+	}
+	p.mu.Unlock()
+}
+
+func (p *poller) setCommandError(err error) {
+	p.mu.Lock()
+	p.state.Syncing = false
+	p.state.Error = "指令失败: " + err.Error()
+	p.syncTarget = nil
+	p.mu.Unlock()
+}
+
 func isAuthErr(err error) bool {
 	var ae *authError
 	return errors.As(err, &ae)
@@ -838,6 +875,7 @@ func isAuthErr(err error) bool {
 
 func (p *poller) run() {
 	for {
+		started := time.Now()
 		on, err := p.c.status()
 		var el *electricData
 		var eerr string
@@ -849,6 +887,7 @@ func (p *poller) run() {
 				p.mu.Lock()
 				p.state.AuthError = true
 				p.state.Online = false
+				p.state.Syncing = false
 				p.state.Error = err2.Error()
 				p.mu.Unlock()
 				time.Sleep(30 * time.Second)
@@ -857,11 +896,24 @@ func (p *poller) run() {
 				eerr = err2.Error()
 			}
 		}
+		p.mu.Lock()
+		stale := started.Before(p.lastCmd)
+		p.mu.Unlock()
+		if stale {
+			// A toggle command happened while this poll was in flight; its
+			// result may still be the old cloud state. Discard it and poll again.
+			select {
+			case <-time.After(100 * time.Millisecond):
+			case <-p.wakeCh:
+			}
+			continue
+		}
 		if err != nil {
 			if isAuthErr(err) {
 				p.mu.Lock()
 				p.state.AuthError = true
 				p.state.Online = false
+				p.state.Syncing = false
 				p.state.Error = err.Error()
 				p.mu.Unlock()
 				time.Sleep(30 * time.Second)
@@ -869,34 +921,84 @@ func (p *poller) run() {
 			}
 			p.mu.Lock()
 			p.state.Online = false
+			p.state.Syncing = false
 			p.state.Error = err.Error()
 			p.mu.Unlock()
 		} else {
-			ts := time.Now().Unix()
-			if el != nil {
-				p.st.addSample(ts, el.PowerW, p.interval)
-			}
 			p.mu.Lock()
-			p.state.Online = true
-			p.state.AuthError = false
-			p.state.Error = ""
-			p.state.ElectricError = eerr
-			p.state.LastUpdate = ts
-			v := on
-			p.state.On = &v
-			if el != nil {
-				p.state.PowerW = el.PowerW
-				p.state.VoltageV = el.VoltageV
-				p.state.CurrentA = el.CurrentA
+			syncing := p.state.Syncing
+			var target *bool
+			if p.syncTarget != nil {
+				v := *p.syncTarget
+				target = &v
 			}
+			since := p.syncSince
 			p.mu.Unlock()
+
+			if syncing && target != nil && on != *target {
+				ts := time.Now().Unix()
+				if el != nil {
+					p.st.addSample(ts, el.PowerW, p.interval)
+				}
+				waiting := time.Since(since) < 2500*time.Millisecond
+				p.mu.Lock()
+				p.state.Online = true
+				p.state.AuthError = false
+				p.state.Error = ""
+				p.state.ElectricError = eerr
+				p.state.LastUpdate = ts
+				if el != nil {
+					p.state.PowerW = el.PowerW
+					p.state.VoltageV = el.VoltageV
+					p.state.CurrentA = el.CurrentA
+				}
+				if !waiting {
+					// The cloud status cache is still stale after the short sync
+					// window. Keep the commanded state visible; the next normal
+					// poll will correct it if the command actually failed.
+					p.state.Syncing = false
+					p.syncTarget = nil
+				}
+				p.mu.Unlock()
+				if waiting {
+					select {
+					case <-time.After(300 * time.Millisecond):
+					case <-p.wakeCh:
+					}
+					continue
+				}
+			} else {
+				ts := time.Now().Unix()
+				if el != nil {
+					p.st.addSample(ts, el.PowerW, p.interval)
+				}
+				p.mu.Lock()
+				p.state.Online = true
+				p.state.AuthError = false
+				p.state.Error = ""
+				p.state.ElectricError = eerr
+				p.state.LastUpdate = ts
+				p.state.Syncing = false
+				p.syncTarget = nil
+				v := on
+				p.state.On = &v
+				if el != nil {
+					p.state.PowerW = el.PowerW
+					p.state.VoltageV = el.VoltageV
+					p.state.CurrentA = el.CurrentA
+				}
+				p.mu.Unlock()
+			}
 		}
 		if time.Since(p.cdTS) >= 30*time.Second {
 			if cd, err := p.c.countdown(); err == nil {
 				p.setCountdown(cd)
 			}
 		}
-		time.Sleep(time.Duration(p.interval) * time.Second)
+		select {
+		case <-time.After(time.Duration(p.interval) * time.Second):
+		case <-p.wakeCh:
+		}
 	}
 }
 
@@ -911,6 +1013,7 @@ type appServer struct {
 	noAuth    bool
 	loginMu   sync.Mutex
 	loginHits map[string][]time.Time
+	toggleMu  sync.Mutex
 }
 
 func newAppServer(st *store, tokens *tokenStore, cloud *cloudClient, poll *poller, auth *authData, noAuth bool) *appServer {
@@ -1087,7 +1190,8 @@ func (s *appServer) api(w http.ResponseWriter, r *http.Request) {
 		st := s.poll.snapshot()
 		cd := s.poll.getCountdown()
 		s.writeJSON(w, 200, map[string]any{
-			"online": st.Online, "on": st.On, "power_w": round3(st.PowerW),
+			"online": st.Online, "on": st.On, "syncing": st.Syncing,
+			"power_w":   round3(st.PowerW),
 			"voltage_v": round3(st.VoltageV), "current_a": round3(st.CurrentA),
 			"last_update": st.LastUpdate, "error": st.Error,
 			"electric_error": st.ElectricError, "auth_error": st.AuthError,
@@ -1142,17 +1246,28 @@ func (s *appServer) apiPost(w http.ResponseWriter, r *http.Request, path string)
 	case "/api/toggle":
 		m := s.readJSON(r)
 		on, _ := m["on"].(bool)
-		ok, err := s.cloud.setStatus(on)
-		if err != nil {
-			s.cloudErr(w, err)
+		if !s.toggleMu.TryLock() {
+			s.writeJSON(w, 202, map[string]any{
+				"ok": true, "busy": true, "on": on, "syncing": true,
+			})
 			return
 		}
-		got, err := s.cloud.status()
-		if err != nil {
-			s.cloudErr(w, err)
-			return
-		}
-		s.writeJSON(w, 200, map[string]any{"ok": ok, "on": got})
+		// Do not block the HTTP response on the cloud command: the cloud can
+		// take seconds to acknowledge, while the plug itself switches at once.
+		// The UI moves optimistically; the poller confirms the real state.
+		s.poll.applyOn(on, true)
+		s.poll.wake()
+		s.writeJSON(w, 200, map[string]any{
+			"ok": true, "on": on, "syncing": true, "queued": true,
+		})
+		go func() {
+			defer s.toggleMu.Unlock()
+			if err := s.cloud.commandStatus(on); err != nil {
+				s.poll.setCommandError(err)
+				return
+			}
+			s.poll.wake()
+		}()
 	case "/api/timers":
 		m := s.readJSON(r)
 		timeMin := int(num(m["time"]))
@@ -1288,7 +1403,7 @@ func main() {
 	st := newStore(filepath.Join(dataDir, "store.json"))
 	tokens := newTokenStore(filepath.Join(dataDir, "token.json"))
 	cloud := &cloudClient{tokens: tokens, sn: sn()}
-	poll := &poller{c: cloud, st: st, interval: st.data.PollInterval}
+	poll := &poller{c: cloud, st: st, interval: st.data.PollInterval, wakeCh: make(chan struct{}, 1)}
 	poll.state = pollState{Online: false}
 	noAuth := env("SUNPLUG_NO_AUTH", "") == "1"
 	auth := newAuth(st, dataDir, noAuth)

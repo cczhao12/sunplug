@@ -110,7 +110,10 @@
     $("#logoutBtn").classList.toggle("hidden", !state.authRequired);
 
     const on = s.on;
-    $("#powerLabel").textContent = on === true ? "已开启" : on === false ? "已关闭" : "未知";
+    const syncing = !!s.syncing;
+    $("#powerLabel").textContent = syncing
+      ? (on ? "正在开启…" : "正在关闭…")
+      : (on === true ? "已开启" : on === false ? "已关闭" : "未知");
     $("#powerW").textContent = on === false ? "0" : num(s.power_w, 1);
     $("#voltage").textContent = s.online ? num(s.voltage_v, 1) : "—";
     $("#current").textContent = s.online ? num(s.current_a, 3) : "—";
@@ -126,6 +129,8 @@
       banner(`云端连接失败：${s.error}`, true);
     } else if (s.electric_error) {
       banner(`实时电力读取失败：${s.electric_error}`, false);
+    } else if (syncing) {
+      banner("正在同步插座状态…", false);
     } else if (!s.online && s.last_update) {
       banner("插座当前离线，显示的是最后一次读数。", false);
     } else {
@@ -140,20 +145,51 @@
   async function togglePower() {
     if (state.toggling) return;
     const sw = $("#toggleBtn");
-    const turningOn = !sw.classList.contains("on");
+    const target = !sw.classList.contains("on");
     state.toggling = true;
     sw.disabled = true;
+    // Optimistic UI: the plug is fast; don't wait for a cloud round-trip
+    // before moving the switch. The backend confirms and clears syncing.
+    sw.classList.toggle("on", target);
+    $("#powerLabel").textContent = target ? "正在开启…" : "正在关闭…";
+    banner("正在同步插座状态…", false);
     try {
-      const r = await api("api/toggle", { method: "POST", body: { on: turningOn } });
+      const r = await api("api/toggle", { method: "POST", body: { on: target } });
+      if (r.busy) {
+        banner("上一条指令还在执行，请稍等。", true);
+        await loadState();
+        return;
+      }
       sw.classList.toggle("on", !!r.on);
-      banner(r.ok ? "" : "指令已发出，但回读状态未确认。", !r.ok);
-      await loadState();
+      // The response is immediate now; don't hold the switch disabled while
+      // the cloud acknowledges. Reconcile in the background.
+      state.toggling = false;
+      sw.disabled = false;
+      reconcile(target);
     } catch (e) {
       banner(`操作失败：${e.message}`, true);
+      await loadState();
     } finally {
       state.toggling = false;
       sw.disabled = false;
     }
+  }
+
+  async function reconcile(target) {
+    for (let i = 0; i < 24; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      try {
+        const s = await api("api/state");
+        renderState(s);
+        if (!s.syncing) {
+          if (s.on !== target) banner("插座状态已回读，和指令不一致。", true);
+          return;
+        }
+      } catch (e) {
+        if (e.message === "unauthorized") return;
+      }
+    }
+    banner("插座状态同步较慢，请点刷新。", true);
   }
 
   async function loadStats() {
