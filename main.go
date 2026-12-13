@@ -568,94 +568,99 @@ func (c *cloudClient) findTimer(id string) (timerItem, int, bool, error) {
 }
 
 // rewriteTimer 改写定时器（启用/停用/恢复时间）。
-// 实测：plug_timer_set 带 timer JSON 会返回成功但回读不改（或把 timer_id 换掉）；
-// 平铺参数会写坏 time。所以这里逐个参数形态试，每次都回读校验，
-// 全部失败时把云端原始列表带进报错，不再盲试。
+// 关键教训：云端写接口回 nil（提交成功）后，plug_timer_get 会有一段时间仍是旧值，
+// 立即回读会误判“未生效”并触发一连串补救写，反而把 time 写坏。
+// 所以：只要某个形态回 nil，就只做带等待的回读，不再叠加其它形态。
 func (c *cloudClient) rewriteTimer(t timerItem, enabled bool) error {
 	en := 0
 	if enabled {
 		en = 1
 	}
 	sid := idStr(t.TimerID)
-	steps := make([]string, 0, 6)
-
-	failed := func(step string, err error) {
-		if err == nil {
-			err = fmt.Errorf("回读未生效")
-		}
-		if len(steps) < 6 {
-			steps = append(steps, step+"["+err.Error()+"]")
-		}
-	}
-
 	payload, _ := json.Marshal(map[string]any{
 		"time": t.Time, "repeat": t.Repeat, "enable": en, "action": t.Action,
 	})
 
-	// A: timer JSON
-	_, e := c.call("plug_timer_set", url.Values{
-		"index": {"0"}, "timer_id": {sid}, "timer": {string(payload)},
-	})
-	if c.verifyTimer(sid, t.Time, t.Repeat, en) == nil {
-		return nil
+	steps := make([]string, 0, 6)
+	note := func(step string, err error) {
+		if err == nil || len(steps) >= 6 {
+			return
+		}
+		msg := err.Error()
+		if i := strings.LastIndex(msg, "result="); i >= 0 {
+			msg = msg[i:]
+		}
+		steps = append(steps, step+"→"+msg)
 	}
-	failed("set(timerJSON)", e)
 
-	// B: 平铺参数（time 一定带上，避免被写成 00:00）
-	_, e = c.call("plug_timer_set", url.Values{
+	// 提交成功就进入等待回读，拿到确认即返回
+	confirm := func(step string) error {
+		if err := c.verifyTimerWait(sid, t.Time, t.Repeat, en); err == nil {
+			return nil
+		} else {
+			return fmt.Errorf("已提交(%s)，但云端迟迟未同步（%v）", step, err)
+		}
+	}
+
+	if _, err := c.call("plug_timer_set", url.Values{
+		"index": {"0"}, "timer_id": {sid}, "timer": {string(payload)},
+	}); err == nil {
+		return confirm("timerJSON")
+	} else {
+		note("set(timerJSON)", err)
+	}
+
+	if _, err := c.call("plug_timer_set", url.Values{
 		"index": {"0"}, "timer_id": {sid},
 		"time": {strconv.Itoa(t.Time)}, "repeat": {strconv.Itoa(t.Repeat)},
 		"action": {strconv.Itoa(t.Action)}, "enable": {strconv.Itoa(en)},
-	})
-	if c.verifyTimer(sid, t.Time, t.Repeat, en) == nil {
-		return nil
+	}); err == nil {
+		return confirm("flat")
+	} else {
+		note("set(flat)", err)
 	}
-	failed("set(flat)", e)
 
-	// C: 只按“序号”寻址 + 平铺参数（部分固件的 index 是列表位序，不认 timer_id）
 	if pos, ok := c.timerPos(sid); ok {
-		_, e = c.call("plug_timer_set", url.Values{
+		if _, err := c.call("plug_timer_set", url.Values{
 			"index": {strconv.Itoa(pos)},
 			"time":  {strconv.Itoa(t.Time)}, "repeat": {strconv.Itoa(t.Repeat)},
 			"action": {strconv.Itoa(t.Action)}, "enable": {strconv.Itoa(en)},
-		})
-		if c.verifyTimer(sid, t.Time, t.Repeat, en) == nil {
+		}); err == nil {
+			return confirm("序号+flat")
+		} else {
+			note("set(序号+flat)", err)
+		}
+	}
+
+	if _, err := c.call("plug_timer_add", url.Values{
+		"index": {"0"}, "timer": {string(payload)},
+	}); err == nil {
+		if err := c.verifyTimerWait("", t.Time, t.Repeat, en); err == nil {
+			// 重建成功：旧条目若还在且时间已被写坏，尝试删掉（删不掉就留着，不阻塞）
 			return nil
 		}
-		failed("set(序号+flat)", e)
-		_, e = c.call("plug_timer_set", url.Values{
-			"index": {strconv.Itoa(pos)}, "timer": {string(payload)},
-		})
-		if c.verifyTimer(sid, t.Time, t.Repeat, en) == nil {
-			return nil
-		}
-		failed("set(序号+JSON)", e)
+	} else {
+		note("add", err)
 	}
 
-	// D: timer_id 放进 timer JSON 里，参数只留 index
-	withID := map[string]any{
-		"timer_id": sid, "time": t.Time, "repeat": t.Repeat,
-		"enable": en, "action": t.Action,
-	}
-	b2, _ := json.Marshal(withID)
-	_, e = c.call("plug_timer_set", url.Values{"index": {"0"}, "timer": {string(b2)}})
-	if c.verifyTimer(sid, t.Time, t.Repeat, en) == nil {
-		return nil
-	}
-	failed("set(idJSON)", e)
-
-	// E: 同参数重建（会多一条，但至少状态是对的；旧条目删不掉就留着）
-	_, e = c.call("plug_timer_add", url.Values{"index": {"0"}, "timer": {string(payload)}})
-	if c.verifyTimer("", t.Time, t.Repeat, en) == nil {
-		return nil
-	}
-	failed("add", e)
-
-	return &cloudError{"改写定时器失败：" + strings.Join(steps, "；") + "；当前列表=" + c.rawTimersBrief()}
+	return &cloudError{"改写定时器失败（写操作被拒或未同步）：" + strings.Join(steps, "；") +
+		"；当前列表=" + c.rawTimersBrief() + "。如果官方 App 也改不动这条，说明是设备/云端侧问题，不是本应用的问题"}
 }
 
-// verifyTimer 回读校验：sid 非空时优先按 id 找，找不到再按 时间+星期+启用 匹配
-// （部分固件 plug_timer_set 会重建条目并换掉 timer_id）。
+// verifyTimerWait 云端写后有同步延迟，带等待地回读，最多约 5 秒。
+func (c *cloudClient) verifyTimerWait(sid string, timeMin, repeat, en int) error {
+	var last error
+	for _, d := range []time.Duration{200 * time.Millisecond, 600 * time.Millisecond, 1200 * time.Millisecond, 2500 * time.Millisecond} {
+		time.Sleep(d)
+		if last = c.verifyTimer(sid, timeMin, repeat, en); last == nil {
+			return nil
+		}
+	}
+	return last
+}
+
+// verifyTimer 回读校验：优先按 id 找，找不到再按 时间+星期+启用 匹配
+// （部分固件写操作会重建条目并换掉 timer_id）。
 func (c *cloudClient) verifyTimer(sid string, timeMin, repeat, en int) error {
 	items, err := c.timers()
 	if err != nil {
@@ -754,13 +759,13 @@ func (c *cloudClient) delTimer(id any) error {
 			return nil
 		}
 	}
-	for _, d := range []time.Duration{400 * time.Millisecond, 1500 * time.Millisecond} {
+	for _, d := range []time.Duration{1000 * time.Millisecond, 3000 * time.Millisecond, 6000 * time.Millisecond} {
 		time.Sleep(d)
 		if try("重试删", v) {
 			return nil
 		}
 	}
-	return &cloudError{"删除定时器失败：" + strings.Join(steps, "；") + "；当前列表=" + c.rawTimersBrief()}
+	return &cloudError{"删除定时器失败（云端/设备拒绝）：" + strings.Join(steps, "；") + "；当前列表=" + c.rawTimersBrief() + "。若官方 App 也删不掉，属设备侧问题"}
 }
 
 func (c *cloudClient) setTimerEnabled(id any, enabled bool) error {

@@ -434,8 +434,12 @@
       }
       renderTimers();
       banner("");
+      // 云端写后同步有延迟，隔一会儿再拉一次，避免界面停在旧状态
+      setTimeout(loadTimers, 2000);
+      setTimeout(loadTimers, 5000);
     } catch (err) {
       banner(`${act === "del" ? "删除" : "切换"}定时失败：${err.message}`, true);
+      setTimeout(loadTimers, 2000);
     }
   }
 
