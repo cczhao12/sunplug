@@ -166,3 +166,22 @@ func TestCountdownRestartMovesDeadlineLater(t *testing.T) {
 		t.Fatalf("restart should move the deadline later: %v -> %v", first, p.cdDeadline)
 	}
 }
+
+func TestTimerTimezoneConversion(t *testing.T) {
+	// Sunday 20:08 local -> Sunday 12:08 UTC, same weekday bit.
+	if tm, rp := localToCloud(20*60+8, 1); tm != 12*60+8 || rp != 1 {
+		t.Fatalf("local->cloud Sunday 20:08 = %d/%d", tm, rp)
+	}
+	// Monday 04:08 local -> Sunday 20:08 UTC, Sunday bit.
+	if tm, rp := localToCloud(4*60+8, 2); tm != 20*60+8 || rp != 1 {
+		t.Fatalf("local->cloud Monday 04:08 = %d/%d", tm, rp)
+	}
+	// Cloud Sunday 20:08 UTC -> Monday 04:08 local, Monday bit.
+	if tm, rp := cloudToLocal(20*60+8, 1); tm != 4*60+8 || rp != 2 {
+		t.Fatalf("cloud->local Sunday 20:08 = %d/%d", tm, rp)
+	}
+	// Round-trip.
+	if tm, rp := cloudToLocal(12*60+8, 1); tm != 20*60+8 || rp != 1 {
+		t.Fatalf("cloud->local Sunday 12:08 = %d/%d", tm, rp)
+	}
+}

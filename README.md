@@ -48,10 +48,10 @@
 需要 Go 1.23+ 和 `fnpack`（脚本会自动下载到 `build/fnpack`）：
 
 ```sh
-bash scripts/build.sh 0.1.18 amd64
+bash scripts/build.sh 0.1.19 amd64
 ```
 
-产物：`build/sunplug_0.1.18_x86.fpk`。
+产物：`build/sunplug_0.1.19_x86.fpk`。
 
 ## GitHub Actions
 
@@ -82,6 +82,7 @@ push 到 `main` 或手动触发 `build-fpk`，会：
 - 定时器 `repeat` 位序按 **bit0=周日 … bit6=周六** 推断；若实际动作星期不符，改 `web/app.js` 的位序。
 - 新建 `timer` JSON 必须用 **`enabled`** 字段；云端会忽略 `enable`，静默创建 00:00 的停用定时器。
 - 新建默认勾选全部星期，`repeat` 必须 1–127；`repeat=0` 会被拒绝。
+- 云端定时器用 **UTC 分钟 + UTC 星期位**；前端/API 用本地时间。跨 08:00 边界时同时旋转 `repeat` 星期位（本地周一 04:08 → 云端周日 20:08）。
 - 启用/停用不使用 `plug_timer_set`（它会把 time 重置为 00:00），而是删除后按原 time/repeat/action 重新添加；timer_id 会变。
 - 删除先直接 `plug_timer_del`；仅 `result=9` 才做一次受控 enable→delete，失败会再停用，避免 00:00 规则生效。
 - 前端增删/启停乐观更新；云端请求后台完成，再拉真实列表校准。

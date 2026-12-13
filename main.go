@@ -382,6 +382,46 @@ func idStr(v any) string {
 	return fmt.Sprint(v)
 }
 
+func localOffsetMin() int {
+	_, sec := time.Now().In(loc).Zone()
+	return sec / 60
+}
+
+func rotR1(mask int) int {
+	return ((mask >> 1) | ((mask & 1) << 6)) & 127
+}
+
+func rotL1(mask int) int {
+	return ((mask << 1) | ((mask >> 6) & 1)) & 127
+}
+
+// Oray 的 plug_timer_get/add 用 UTC 分钟和 UTC 星期位；官方 App 显示时
+// 加设备时区偏移。这里在本地时间和云端 UTC 之间转换，跨天时同步旋转
+// repeat 位。
+func localToCloud(timeMin, repeat int) (int, int) {
+	t := timeMin - localOffsetMin()
+	if t < 0 {
+		t += 1440
+		repeat = rotR1(repeat)
+	} else if t >= 1440 {
+		t -= 1440
+		repeat = rotL1(repeat)
+	}
+	return t, repeat & 127
+}
+
+func cloudToLocal(timeMin, repeat int) (int, int) {
+	t := timeMin + localOffsetMin()
+	if t >= 1440 {
+		t -= 1440
+		repeat = rotL1(repeat)
+	} else if t < 0 {
+		t += 1440
+		repeat = rotR1(repeat)
+	}
+	return t, repeat & 127
+}
+
 type countdownData struct {
 	Count     int            `json:"count"`
 	Total     int            `json:"total"`
@@ -520,6 +560,7 @@ func (c *cloudClient) timers() ([]timerItem, error) {
 				t.Enabled = *t.Enable
 				t.Enable = nil
 			}
+			t.Time, t.Repeat = cloudToLocal(t.Time, t.Repeat)
 			out = append(out, t)
 		}
 	}
@@ -531,8 +572,9 @@ func (c *cloudClient) addTimer(timeMin, repeat, action int, enabled bool) (any, 
 	if enabled {
 		en = 1
 	}
+	cloudTime, cloudRepeat := localToCloud(timeMin%1440, repeat&127)
 	payload, _ := json.Marshal(map[string]int{
-		"time": timeMin % 1440, "repeat": repeat & 127, "enabled": en, "action": action,
+		"time": cloudTime, "repeat": cloudRepeat, "enabled": en, "action": action,
 	})
 	m, err := c.call("plug_timer_add", url.Values{
 		"index": {"0"},
@@ -670,7 +712,7 @@ func (s *appServer) retryTimerFix(sid, kind string, enabled bool) {
 		case "delete":
 			pending, err = s.cloud.delTimer(sid)
 		default:
-			pending, err = s.cloud.setTimerEnabled(sid, enabled)
+			_, pending, err = s.cloud.setTimerEnabled(sid, enabled)
 		}
 		if err == nil && !pending {
 			if items, e := s.cloud.timers(); e == nil {
@@ -727,11 +769,11 @@ func (c *cloudClient) delTimer(id any) (bool, error) {
 	return false, last
 }
 
-func (c *cloudClient) setTimerEnabled(id any, enabled bool) (bool, error) {
+func (c *cloudClient) setTimerEnabled(id any, enabled bool) (any, bool, error) {
 	sid := idStr(id)
 	items, err := c.timers()
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 	var found *timerItem
 	for i := range items {
@@ -741,22 +783,23 @@ func (c *cloudClient) setTimerEnabled(id any, enabled bool) (bool, error) {
 		}
 	}
 	if found == nil {
-		return false, &cloudError{"定时器已不存在，请刷新列表"}
+		return nil, false, &cloudError{"定时器已不存在，请刷新列表"}
 	}
 	current := found.Enabled == 1
 	if current == enabled {
-		return false, nil
+		return found.TimerID, false, nil
 	}
 	// plug_timer_set 会把 time 重置为 00:00；删除 + 按原参数重新添加才能
 	// 保留时间。timer_id 会变，前端随后重新拉列表。
 	if _, err := c.delTimer(found.TimerID); err != nil {
-		return false, err
+		return nil, false, err
 	}
-	if _, err := c.addTimer(found.Time, found.Repeat, found.Action, enabled); err != nil {
+	newID, err := c.addTimer(found.Time, found.Repeat, found.Action, enabled)
+	if err != nil {
 		_, _ = c.addTimer(found.Time, found.Repeat, found.Action, current)
-		return false, err
+		return nil, false, err
 	}
-	return false, nil
+	return newID, false, nil
 }
 
 func (c *cloudClient) countdown() (countdownData, error) {
@@ -1999,7 +2042,7 @@ func (s *appServer) apiPost(w http.ResponseWriter, r *http.Request, path string)
 		}
 		s.writeJSON(w, 200, map[string]any{"ok": true, "timer_id": id,
 			"item": map[string]any{"timer_id": id, "time": int(tf), "repeat": int(rf),
-				"action": action, "enabled": enInt}})
+				"action": action, "enabled": enInt}, "items": items})
 	case "/api/timers/state":
 		m, ok := s.jsonBody(w, r)
 		if !ok {
@@ -2021,7 +2064,7 @@ func (s *appServer) apiPost(w http.ResponseWriter, r *http.Request, path string)
 			s.badRequest(w, "enabled 必须是布尔值")
 			return
 		}
-		pending, err := s.cloud.setTimerEnabled(id, enabled)
+		newID, pending, err := s.cloud.setTimerEnabled(id, enabled)
 		if err != nil {
 			s.cloudErr(w, err)
 			return
@@ -2031,10 +2074,10 @@ func (s *appServer) apiPost(w http.ResponseWriter, r *http.Request, path string)
 		if pending {
 			go s.retryTimerFix(idStr(id), "state", enabled)
 			s.writeJSON(w, 202, map[string]any{"ok": true, "pending": true,
-				"message": "已提交，云端同步中…", "items": items})
+				"message": "已提交，云端同步中…", "timer_id": newID, "items": items})
 			return
 		}
-		s.writeJSON(w, 200, map[string]any{"ok": true, "items": items})
+		s.writeJSON(w, 200, map[string]any{"ok": true, "timer_id": newID, "items": items})
 	case "/api/timers/delete":
 		m, ok := s.jsonBody(w, r)
 		if !ok {

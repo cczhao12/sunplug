@@ -355,6 +355,7 @@
     if (state.timerBusy) return;
     try {
       const r = await api("api/timers");
+      if (state.timerBusy) return;
       state.timers = r.items || [];
       renderTimers();
     } catch (e) {
@@ -421,8 +422,16 @@
         method: "POST",
         body: { time: hh * 60 + mm, repeat: mask, action, enabled },
       });
-      const idx = state.timers.findIndex((x) => String(x.timer_id) === pendingId);
-      if (idx >= 0 && r.item) state.timers[idx] = r.item;
+      let merged = r.items;
+      if (merged) {
+        if (r.item && !merged.some((x) => String(x.timer_id) === String(r.item.timer_id))) {
+          merged = [...merged, r.item];
+        }
+        state.timers = merged;
+      } else {
+        const idx = state.timers.findIndex((x) => String(x.timer_id) === pendingId);
+        if (idx >= 0 && r.item) state.timers[idx] = r.item;
+      }
       renderTimers();
       banner("");
     } catch (err) {
@@ -431,7 +440,6 @@
       banner(`添加定时失败：${err.message}`, true);
     } finally {
       state.timerBusy = false;
-      setTimeout(loadTimers, 800);
     }
   }
 
@@ -450,7 +458,11 @@
       renderTimers();
       state.timerBusy = true;
       try {
-        await api("api/timers/delete", { method: "POST", body: { timer_id: id } });
+        const r = await api("api/timers/delete", { method: "POST", body: { timer_id: id } });
+        if (r.items) {
+          state.timers = r.items.filter((x) => String(x.timer_id) !== String(id));
+          renderTimers();
+        }
         banner("");
       } catch (err) {
         state.timers.splice(idx, 0, removed);
@@ -458,7 +470,6 @@
         banner(`删除定时失败：${err.message}`, true);
       } finally {
         state.timerBusy = false;
-        setTimeout(loadTimers, 800);
       }
       return;
     }
@@ -474,6 +485,11 @@
           method: "POST", body: { timer_id: id, enabled: target },
         });
         if (r.timer_id) cur.timer_id = r.timer_id;
+        if (r.items && r.items.length) {
+          const staleOld = r.items.some((x) => String(x.timer_id) === String(id)
+            && Number(x.enabled) !== (target ? 1 : 0));
+          if (!staleOld) state.timers = r.items;
+        }
         renderTimers();
         banner("");
       } catch (err) {
@@ -482,7 +498,6 @@
         banner(`切换定时失败：${err.message}`, true);
       } finally {
         state.timerBusy = false;
-        setTimeout(loadTimers, 800);
       }
     }
   }
