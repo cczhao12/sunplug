@@ -2,11 +2,8 @@
 # 由 fnOS 应用中心调用：main start | stop | status
 #   start 成功 0、失败 1（原因写入 TRIM_TEMP_LOGFILE，显示给用户）；stop 成功 0；status 运行中 0、未运行 3
 #
-# 以 root 执行（run-as=root）只为监听 1024 以下端口：
-# - fnOS 的 privilege 不支持 capabilities，也没有 setcap/runuser，所以用 setpriv 降权为应用用户，
-#   只留 net_bind_service 并设 no-new-privs；没有 setpriv 就报错，绝不退回 root。
-# - TRIM_PKGVAR、TRIM_APPDEST、TRIM_PKGMETA 对应用用户可写，root 不读写其中的文件（防符号链接、伪造 PID）：
-#   日志由降权后的进程打开；不用 PID 文件，按“应用用户 + 精确命令行”找进程。唯一例外是 fix_owner。
+# 以 root 执行只为 fix_owner 把保留数据目录的属主改回应用用户，以及清理 root 拥有的旧日志/pid；
+# 实际进程用 setpriv 降权为应用用户，不保留任何 capabilities。
 
 BIN="${TRIM_APPDEST}/bin/sunplug"
 SOCKET="${TRIM_APPDEST}/app.sock"
@@ -17,16 +14,9 @@ fail() {
     exit 1
 }
 
-# 不能用 -x（要求整条命令行完全相等）：本应用的进程带参数（run/core/admin），
-# 只匹配监督进程本身 <BIN> run，或早期无参数直接跑的 <BIN>。
+# 按“应用用户 + 精确命令行”找进程；本应用只有 <BIN> run 这一种长期进程。
 pids() {
     pgrep -u "${TRIM_USERNAME}" -f "^${BIN}( run)?$" 2>/dev/null || true
-}
-
-# 本应用的**全部**进程（run + core + admin）。停止与孤儿清理必须按这个集合杀，
-# 只杀 run 会留下 core/admin（现场因此叠过 4 套）。
-all_pids() {
-    pgrep -u "${TRIM_USERNAME}" -f "^${BIN}( run| core| admin)?$" 2>/dev/null || true
 }
 
 status() {
@@ -51,15 +41,15 @@ start_process() {
     if status; then
         return 0
     fi
-    # 没有监督进程、却还有 core/admin 残留：上一轮被强杀（平台 kill 或 OOM）留下的孤儿。
+    # 没有运行进程、却还有残留：上一轮被强杀（平台 kill 或 OOM）留下的孤儿。
     # 直接起新的会和它们抢 app.sock / 端口，先把残留清干净。
     local orphans
-    orphans=$(all_pids)
+    orphans=$(pids)
     if [ -n "${orphans}" ]; then
         echo "清理上一轮残留进程：$(echo ${orphans} | tr '\n' ' ')"
         kill -TERM ${orphans} 2>/dev/null
         sleep 2
-        orphans=$(all_pids)
+        orphans=$(pids)
         [ -n "${orphans}" ] && kill -KILL ${orphans} 2>/dev/null
         sleep 1
     fi
@@ -74,10 +64,10 @@ start_process() {
     rm -f "${TRIM_PKGVAR}/app.pid" "${TRIM_PKGMETA}/app.pid"
     [ -O "${LOG_FILE}" ] && rm -f "${LOG_FILE}"
 
-    # 由降权后的 sh 打开日志再 exec，root 不碰日志；HOME 只设环境变量（Caddy 包初始化时就读 HOME），目录由程序自己创建。
+    # 由降权后的 sh 打开日志再 exec，root 不碰日志；HOME 只设环境变量，目录由程序自己创建。
     HOME="${TRIM_PKGVAR}/home" SUNPLUG_NO_AUTH=1 setpriv --reuid="${TRIM_USERNAME}" --regid="${TRIM_GROUPNAME}" --init-groups \
-        --inh-caps=-all,+net_bind_service --ambient-caps=-all,+net_bind_service \
-        --bounding-set=-all,+net_bind_service --no-new-privs \
+        --inh-caps=-all --ambient-caps=-all \
+        --bounding-set=-all --no-new-privs \
         /bin/sh -c 'exec "$0" "$1" >>"$2" 2>&1' "${BIN}" run "${LOG_FILE}" </dev/null &
 
     local count=0
@@ -93,22 +83,22 @@ start_process() {
 
 stop_process() {
     local p
-    p=$(all_pids)
+    p=$(pids)
     [ -n "${p}" ] || return 0
-    # 先 TERM 整组（run 会带着 core/admin 优雅退出），再把漏掉的补刀
+    # 先 TERM 整个进程，再把漏掉的补刀
     kill -TERM ${p} 2>/dev/null
     local count=0
-    while [ -n "$(all_pids)" ] && [ $count -lt 10 ]; do
+    while [ -n "$(pids)" ] && [ $count -lt 10 ]; do
         sleep 1
         count=$((count + 1))
     done
-    p=$(all_pids)
+    p=$(pids)
     if [ -n "${p}" ]; then
         kill -KILL ${p} 2>/dev/null
         sleep 1
     fi
     # 最后确认：还有残留就写进日志，便于现场排障
-    p=$(all_pids)
+    p=$(pids)
     if [ -n "${p}" ]; then
         echo "警告：仍有进程未退出：$(echo ${p} | tr '\n' ' ')" >> "${TRIM_TEMP_LOGFILE}" 2>/dev/null
     fi

@@ -7,8 +7,8 @@
         "field": "wizard_delete_data",
         "label": "应用数据",
         "options": [
-          { "label": "保留：站点、证书和 DNS 凭据，重新安装后继续使用", "value": "keep" },
-          { "label": "删除：站点、证书和 DNS 凭据全部删除", "value": "delete" }
+          { "label": "保留：Oray token、电量统计和设置，重新安装后继续使用", "value": "keep" },
+          { "label": "删除：Oray token、电量统计和设置全部删除", "value": "delete" }
         ],
         "rules": [{ "required": true, "message": "请选择如何处理应用数据" }]
       }

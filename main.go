@@ -44,6 +44,7 @@ const (
 	userAgent     = "SLCC/15.3.4 (IOS,appname=sunloginControlClient)"
 	appID         = "kNUC97u86Zr7mt9xeZVl"
 	modelName     = "C2-BLE-V3"
+	syncWindow    = 20 * time.Second
 )
 
 var (
@@ -169,10 +170,27 @@ type tokenData struct {
 	RefreshTTL     int64  `json:"refresh_ttl"`
 }
 
+func mergeToken(old, d tokenData) tokenData {
+	if d.AccessToken == "" {
+		d.AccessToken = old.AccessToken
+	}
+	if d.RefreshToken == "" {
+		d.RefreshToken = old.RefreshToken
+	}
+	if d.RefreshExpires == 0 {
+		d.RefreshExpires = old.RefreshExpires
+	}
+	if d.RefreshTTL == 0 {
+		d.RefreshTTL = old.RefreshTTL
+	}
+	return d
+}
+
 type tokenStore struct {
-	mu   sync.Mutex
-	path string
-	data tokenData
+	mu          sync.Mutex
+	path        string
+	data        tokenData
+	lastAttempt time.Time
 }
 
 func newTokenStore(path string) *tokenStore {
@@ -183,22 +201,56 @@ func newTokenStore(path string) *tokenStore {
 	return t
 }
 
+func writeFileSync(path string, b []byte, mode os.FileMode) error {
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
+	if err != nil {
+		return err
+	}
+	if _, err = f.Write(b); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err = f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err = f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err = os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if d, err := os.Open(filepath.Dir(path)); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
+}
+
 func (t *tokenStore) saveLocked() error {
 	b, err := json.Marshal(t.data)
 	if err != nil {
 		return err
 	}
-	tmp := t.path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0600); err != nil {
-		return err
-	}
-	_ = os.Chmod(tmp, 0600)
-	return os.Rename(tmp, t.path)
+	return writeFileSync(t.path, b, 0600)
 }
 
-func (t *tokenStore) access() string { return t.data.AccessToken }
+func (t *tokenStore) access() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.data.AccessToken
+}
 
-func (t *tokenStore) exp() int64 { return jwtExp(t.data.AccessToken) }
+func (t *tokenStore) exp() int64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return jwtExp(t.data.AccessToken)
+}
 
 func (t *tokenStore) ensure() error {
 	t.mu.Lock()
@@ -213,6 +265,10 @@ func (t *tokenStore) ensure() error {
 	if exp-time.Now().Unix() > 600 {
 		return nil
 	}
+	if time.Since(t.lastAttempt) < time.Minute {
+		return nil
+	}
+	t.lastAttempt = time.Now()
 	return t.refreshLocked()
 }
 
@@ -247,8 +303,17 @@ func (t *tokenStore) refreshLocked() error {
 	if len(d.AccessToken) < 50 {
 		return &authError{"refresh returned no token"}
 	}
+	d = mergeToken(t.data, d)
+	if d.RefreshToken == "" {
+		return &authError{"refresh returned no refresh_token"}
+	}
+	old := t.data
 	t.data = d
-	return t.saveLocked()
+	if err := t.saveLocked(); err != nil {
+		t.data = old
+		return err
+	}
+	return nil
 }
 
 func (t *tokenStore) setJSON(b []byte) error {
@@ -261,8 +326,16 @@ func (t *tokenStore) setJSON(b []byte) error {
 	if len(d.AccessToken) < 50 {
 		return errors.New("missing access_token")
 	}
+	if strings.TrimSpace(d.RefreshToken) == "" {
+		return errors.New("missing refresh_token")
+	}
+	old := t.data
 	t.data = d
-	return t.saveLocked()
+	if err := t.saveLocked(); err != nil {
+		t.data = old
+		return err
+	}
+	return nil
 }
 
 func trunc(s string, n int) string {
@@ -456,13 +529,9 @@ func (c *cloudClient) delTimer(id any) error {
 	}
 	var ce *cloudError
 	if errors.As(err, &ce) && strings.Contains(ce.msg, "result=9") {
-		// Firmware quirk: a disabled timer has to be normalised before delete.
-		_, _ = c.call("plug_timer_set", url.Values{
-			"index": {"0"}, "timer_id": {fmt.Sprint(id)}, "enabled": {"1"},
-		})
-		_, err = c.call("plug_timer_del", url.Values{
-			"index": {"0"}, "timer_id": {fmt.Sprint(id)},
-		})
+		// Do NOT normalize with plug_timer_set: that resets time to 00:00 and
+		// can leave a live midnight rule if the following delete fails.
+		return &cloudError{"定时器处于停用状态；请先在官方 App 启用或删除，避免被重置为 00:00"}
 	}
 	return err
 }
@@ -552,7 +621,22 @@ type store struct {
 func newStore(path string) *store {
 	s := &store{path: path}
 	if b, err := os.ReadFile(path); err == nil {
-		_ = json.Unmarshal(b, &s.data)
+		if err := json.Unmarshal(b, &s.data); err != nil {
+			// Never silently overwrite a corrupt store with defaults. Keep the
+			// original bytes as .bad so history can be recovered by hand.
+			bad := path + ".bad"
+			if _, statErr := os.Stat(bad); statErr == nil {
+				bad = path + ".bad." + time.Now().Format("20060102-150405")
+			}
+			if renameErr := os.Rename(path, bad); renameErr != nil {
+				log.Printf("store corrupt (%v), but rename to %s failed: %v", err, bad, renameErr)
+			} else {
+				log.Printf("store corrupt (%v), preserved at %s", err, bad)
+			}
+			s.data = storeData{}
+		}
+	} else if !os.IsNotExist(err) {
+		log.Printf("store read: %v", err)
 	}
 	// 0.1.x stored the full 7-day sample array. Migrate the last point and drop
 	// the array: rewriting a growing multi-MB JSON every 10s was pure write
@@ -589,14 +673,12 @@ func newStore(path string) *store {
 func (s *store) saveLocked() {
 	b, err := json.MarshalIndent(s.data, "", "  ")
 	if err != nil {
+		log.Printf("store marshal: %v", err)
 		return
 	}
-	tmp := s.path + ".tmp"
-	if os.WriteFile(tmp, b, 0600) != nil {
-		return
+	if err := writeFileSync(s.path, b, 0600); err != nil {
+		log.Printf("store save: %v", err)
 	}
-	_ = os.Chmod(tmp, 0600)
-	_ = os.Rename(tmp, s.path)
 }
 
 func (s *store) addSample(ts int64, power float64, interval int) {
@@ -675,6 +757,12 @@ func (s *store) sumBetween(a, b time.Time) float64 {
 
 func round3(v float64) float64 {
 	return math.Round(v*1000) / 1000
+}
+
+func (s *store) nameBaseline() (string, float64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.data.Name, s.data.Baseline
 }
 
 func (s *store) stats() map[string]any {
@@ -789,7 +877,9 @@ func (a *authData) setPassword(pw string) {
 }
 
 func (a *authData) check(pw string) bool {
+	a.st.mu.Lock()
 	raw := a.st.data.PasswordHash
+	a.st.mu.Unlock()
 	parts := strings.SplitN(raw, "$", 2)
 	if len(parts) != 2 {
 		return false
@@ -807,7 +897,10 @@ func (a *authData) check(pw string) bool {
 }
 
 func (a *authData) cookie() string {
-	mac := hmac.New(sha256.New, []byte(a.st.data.Secret))
+	a.st.mu.Lock()
+	secret := a.st.data.Secret
+	a.st.mu.Unlock()
+	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write([]byte("sunplug"))
 	return hex.EncodeToString(mac.Sum(nil))
 }
@@ -869,6 +962,18 @@ func (p *poller) snapshot() pollState {
 	return p.state
 }
 
+func (p *poller) getInterval() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.interval
+}
+
+func (p *poller) countdownDue(d time.Duration) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return time.Since(p.cdTS) >= d
+}
+
 func (p *poller) getCountdown() countdownData {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -897,6 +1002,15 @@ func (p *poller) wake() {
 	}
 }
 
+func (p *poller) sleepOrWake(d time.Duration) {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-p.wakeCh:
+	}
+}
+
 func (p *poller) applyOn(on bool, syncing bool) {
 	p.mu.Lock()
 	p.state.On = &on
@@ -908,7 +1022,7 @@ func (p *poller) applyOn(on bool, syncing bool) {
 		v := on
 		p.syncTarget = &v
 		p.syncSince = time.Now()
-		time.AfterFunc(2500*time.Millisecond, func() { p.clearSyncing(on) })
+		time.AfterFunc(syncWindow, func() { p.clearSyncing(on) })
 	} else {
 		p.syncTarget = nil
 	}
@@ -947,6 +1061,7 @@ func isAuthErr(err error) bool {
 func (p *poller) run() {
 	for {
 		started := time.Now()
+		interval := p.getInterval()
 		on, err := p.c.status()
 		var el *electricData
 		var eerr string
@@ -961,7 +1076,7 @@ func (p *poller) run() {
 				p.state.Syncing = false
 				p.state.Error = err2.Error()
 				p.mu.Unlock()
-				time.Sleep(30 * time.Second)
+				p.sleepOrWake(30 * time.Second)
 				continue
 			} else {
 				eerr = err2.Error()
@@ -987,7 +1102,7 @@ func (p *poller) run() {
 				p.state.Syncing = false
 				p.state.Error = err.Error()
 				p.mu.Unlock()
-				time.Sleep(30 * time.Second)
+				p.sleepOrWake(30 * time.Second)
 				continue
 			}
 			p.mu.Lock()
@@ -1008,7 +1123,7 @@ func (p *poller) run() {
 
 			if syncing && target != nil && on != *target {
 				ts := time.Now().Unix()
-				waiting := time.Since(since) < 2500*time.Millisecond
+				waiting := time.Since(since) < syncWindow
 				p.mu.Lock()
 				p.state.Online = true
 				p.state.AuthError = false
@@ -1029,16 +1144,21 @@ func (p *poller) run() {
 				}
 				p.mu.Unlock()
 				if waiting {
-					select {
-					case <-time.After(300 * time.Millisecond):
-					case <-p.wakeCh:
+					if time.Since(since) < 2500*time.Millisecond {
+						select {
+						case <-time.After(300 * time.Millisecond):
+						case <-p.wakeCh:
+						}
+						continue
 					}
-					continue
+					// Keep the optimistic state for the rest of syncWindow, but
+					// use the normal poll interval instead of hammering the
+					// cloud every 300ms.
 				}
 			} else {
 				ts := time.Now().Unix()
 				if el != nil {
-					p.st.addSample(ts, el.PowerW, p.interval)
+					p.st.addSample(ts, el.PowerW, interval)
 				}
 				p.mu.Lock()
 				p.state.Online = true
@@ -1058,7 +1178,7 @@ func (p *poller) run() {
 				p.mu.Unlock()
 			}
 		}
-		if time.Since(p.cdTS) >= 30*time.Second {
+		if p.countdownDue(30 * time.Second) {
 			if cd, err := p.c.countdown(); err == nil {
 				p.setCountdown(cd)
 			}
@@ -1070,7 +1190,7 @@ func (p *poller) run() {
 			p.ledTS = time.Now()
 		}
 		select {
-		case <-time.After(time.Duration(p.interval) * time.Second):
+		case <-time.After(time.Duration(interval) * time.Second):
 		case <-p.wakeCh:
 		}
 	}
@@ -1136,12 +1256,36 @@ func (s *appServer) writeJSON(w http.ResponseWriter, code int, v any) {
 	_, _ = w.Write(b)
 }
 
-func (s *appServer) readJSON(r *http.Request) map[string]any {
+func (s *appServer) readJSON(r *http.Request) (map[string]any, error) {
 	defer r.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+	if len(bytes.TrimSpace(body)) == 0 {
+		return nil, errors.New("empty body")
+	}
 	var m map[string]any
-	_ = json.Unmarshal(body, &m)
-	return m
+	if err := json.Unmarshal(body, &m); err != nil {
+		return nil, err
+	}
+	if m == nil {
+		return nil, errors.New("body must be a JSON object")
+	}
+	return m, nil
+}
+
+func (s *appServer) badRequest(w http.ResponseWriter, msg string) {
+	s.writeJSON(w, http.StatusBadRequest, map[string]any{"error": "bad_request", "message": msg})
+}
+
+func (s *appServer) jsonBody(w http.ResponseWriter, r *http.Request) (map[string]any, bool) {
+	m, err := s.readJSON(r)
+	if err != nil {
+		s.badRequest(w, "请求体必须是 JSON 对象："+err.Error())
+		return nil, false
+	}
+	return m, true
 }
 
 func (s *appServer) cookie(r *http.Request) string {
@@ -1227,8 +1371,15 @@ func (s *appServer) api(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.loginMu.Unlock()
-		m := s.readJSON(r)
-		pw, _ := m["password"].(string)
+		m, ok := s.jsonBody(w, r)
+		if !ok {
+			return
+		}
+		pw, ok := m["password"].(string)
+		if !ok || pw == "" {
+			s.badRequest(w, "password 必须是非空字符串")
+			return
+		}
 		if s.auth.check(pw) {
 			s.loginMu.Lock()
 			s.loginHits[ip] = nil
@@ -1263,6 +1414,8 @@ func (s *appServer) api(w http.ResponseWriter, r *http.Request) {
 	case "/api/state":
 		st := s.poll.snapshot()
 		cd := s.poll.getCountdown()
+		name, baseline := s.st.nameBaseline()
+		interval := s.poll.getInterval()
 		s.writeJSON(w, 200, map[string]any{
 			"online": st.Online, "on": st.On, "syncing": st.Syncing,
 			"led":       st.LED,
@@ -1270,9 +1423,9 @@ func (s *appServer) api(w http.ResponseWriter, r *http.Request) {
 			"voltage_v": round3(st.VoltageV), "current_a": round3(st.CurrentA),
 			"last_update": st.LastUpdate, "error": st.Error,
 			"electric_error": st.ElectricError, "auth_error": st.AuthError,
-			"name": s.st.data.Name, "model": modelName, "sn": maskSN(sn()),
-			"poll_interval": s.poll.interval,
-			"baseline_kwh":  round3(s.st.data.Baseline),
+			"name": name, "model": modelName, "sn": maskSN(sn()),
+			"poll_interval": interval,
+			"baseline_kwh":  round3(baseline),
 			"countdown":     cd, "server_time": time.Now().Unix(),
 			"auth_required": !s.noAuth,
 		})
@@ -1307,9 +1460,10 @@ func (s *appServer) api(w http.ResponseWriter, r *http.Request) {
 		}
 		s.writeJSON(w, 200, cd)
 	case "/api/config":
+		name, baseline := s.st.nameBaseline()
 		s.writeJSON(w, 200, map[string]any{
-			"name": s.st.data.Name, "model": modelName, "sn": maskSN(sn()),
-			"poll_interval": s.poll.interval, "baseline_kwh": round3(s.st.data.Baseline),
+			"name": name, "model": modelName, "sn": maskSN(sn()),
+			"poll_interval": s.poll.getInterval(), "baseline_kwh": round3(baseline),
 			"led": s.poll.snapshot().LED,
 		})
 	default:
@@ -1320,8 +1474,15 @@ func (s *appServer) api(w http.ResponseWriter, r *http.Request) {
 func (s *appServer) apiPost(w http.ResponseWriter, r *http.Request, path string) {
 	switch path {
 	case "/api/toggle":
-		m := s.readJSON(r)
-		on, _ := m["on"].(bool)
+		m, ok := s.jsonBody(w, r)
+		if !ok {
+			return
+		}
+		on, ok := m["on"].(bool)
+		if !ok {
+			s.badRequest(w, "on 必须是布尔值")
+			return
+		}
 		if !s.toggleMu.TryLock() {
 			s.writeJSON(w, 202, map[string]any{
 				"ok": true, "busy": true, "on": on, "syncing": true,
@@ -1345,18 +1506,59 @@ func (s *appServer) apiPost(w http.ResponseWriter, r *http.Request, path string)
 			s.poll.wake()
 		}()
 	case "/api/timers":
-		m := s.readJSON(r)
-		timeMin := int(num(m["time"]))
-		repeat := int(num(m["repeat"]))
+		m, ok := s.jsonBody(w, r)
+		if !ok {
+			return
+		}
+		tv, ok := m["time"]
+		if !ok {
+			s.badRequest(w, "time 必须是 0–1439 的整数分钟")
+			return
+		}
+		tf, ok := tv.(float64)
+		if !ok || tf != math.Trunc(tf) || tf < 0 || tf > 1439 {
+			s.badRequest(w, "time 必须是 0–1439 的整数分钟")
+			return
+		}
+		rv, ok := m["repeat"]
+		if !ok {
+			s.badRequest(w, "repeat 必须是 0–127 的整数位掩码")
+			return
+		}
+		rf, ok := rv.(float64)
+		if !ok || rf != math.Trunc(rf) || rf < 0 || rf > 127 {
+			s.badRequest(w, "repeat 必须是 0–127 的整数位掩码")
+			return
+		}
+		av, ok := m["action"]
+		if !ok {
+			s.badRequest(w, "action 必须是 0/1 或布尔值")
+			return
+		}
 		action := 0
-		if b, _ := m["action"].(bool); b || num(m["action"]) != 0 {
-			action = 1
+		switch x := av.(type) {
+		case bool:
+			if x {
+				action = 1
+			}
+		case float64:
+			if x != 0 {
+				action = 1
+			}
+		default:
+			s.badRequest(w, "action 必须是 0/1 或布尔值")
+			return
 		}
 		enabled := true
-		if b, ok := m["enabled"].(bool); ok {
+		if v, exists := m["enabled"]; exists {
+			b, ok := v.(bool)
+			if !ok {
+				s.badRequest(w, "enabled 必须是布尔值")
+				return
+			}
 			enabled = b
 		}
-		id, err := s.cloud.addTimer(timeMin, repeat, action, enabled)
+		id, err := s.cloud.addTimer(int(tf), int(rf), action, enabled)
 		if err != nil {
 			s.cloudErr(w, err)
 			return
@@ -1364,21 +1566,68 @@ func (s *appServer) apiPost(w http.ResponseWriter, r *http.Request, path string)
 		items, _ := s.cloud.timers()
 		s.writeJSON(w, 200, map[string]any{"ok": true, "timer_id": id, "items": items})
 	case "/api/timers/delete":
-		m := s.readJSON(r)
-		if err := s.cloud.delTimer(m["timer_id"]); err != nil {
+		m, ok := s.jsonBody(w, r)
+		if !ok {
+			return
+		}
+		id, exists := m["timer_id"]
+		if !exists || id == nil {
+			s.badRequest(w, "timer_id 不能为空")
+			return
+		}
+		switch id.(type) {
+		case string, float64:
+		default:
+			s.badRequest(w, "timer_id 必须是字符串或数字")
+			return
+		}
+		if fmt.Sprint(id) == "" {
+			s.badRequest(w, "timer_id 不能为空")
+			return
+		}
+		if err := s.cloud.delTimer(id); err != nil {
 			s.cloudErr(w, err)
 			return
 		}
 		items, _ := s.cloud.timers()
 		s.writeJSON(w, 200, map[string]any{"ok": true, "items": items})
 	case "/api/countdown":
-		m := s.readJSON(r)
-		seconds := int(num(m["seconds"]))
-		action := 0
-		if num(m["action"]) != 0 {
-			action = 1
+		m, ok := s.jsonBody(w, r)
+		if !ok {
+			return
 		}
-		if err := s.cloud.addCountdown(seconds, action); err != nil {
+		sv, ok := m["seconds"]
+		if !ok {
+			s.badRequest(w, "seconds 必须是 1–86400 的整数")
+			return
+		}
+		sf, ok := sv.(float64)
+		if !ok || sf < 1 || sf > 86400 || sf != math.Trunc(sf) {
+			s.badRequest(w, "seconds 必须是 1–86400 的整数")
+			return
+		}
+		av, ok := m["action"]
+		if !ok {
+			s.badRequest(w, "action 必须是 0/1 或布尔值")
+			return
+		}
+		action := 0
+		switch x := av.(type) {
+		case bool:
+			if x {
+				action = 1
+			}
+		case float64:
+			if x != 0 && x != 1 {
+				s.badRequest(w, "action 必须是 0/1 或布尔值")
+				return
+			}
+			action = int(x)
+		default:
+			s.badRequest(w, "action 必须是 0/1 或布尔值")
+			return
+		}
+		if err := s.cloud.addCountdown(int(sf), action); err != nil {
 			s.cloudErr(w, err)
 			return
 		}
@@ -1402,8 +1651,15 @@ func (s *appServer) apiPost(w http.ResponseWriter, r *http.Request, path string)
 		s.poll.setCountdown(cd)
 		s.writeJSON(w, 200, map[string]any{"ok": true, "count": cd.Count, "total": cd.Total, "action": cd.Action, "sampled_at": cd.SampledAt, "raw": cd.Raw})
 	case "/api/led":
-		m := s.readJSON(r)
-		on, _ := m["on"].(bool)
+		m, ok := s.jsonBody(w, r)
+		if !ok {
+			return
+		}
+		on, ok := m["on"].(bool)
+		if !ok {
+			s.badRequest(w, "on 必须是布尔值")
+			return
+		}
 		if err := s.cloud.setLED(on); err != nil {
 			s.cloudErr(w, err)
 			return
@@ -1411,40 +1667,81 @@ func (s *appServer) apiPost(w http.ResponseWriter, r *http.Request, path string)
 		s.poll.setLED(on)
 		s.writeJSON(w, 200, map[string]any{"ok": true, "led": on})
 	case "/api/config":
-		m := s.readJSON(r)
-		s.st.mu.Lock()
-		if v, ok := m["name"].(string); ok && v != "" {
-			s.st.data.Name = v
+		m, ok := s.jsonBody(w, r)
+		if !ok {
+			return
 		}
-		if v, ok := m["baseline_kwh"]; ok {
-			s.st.data.Baseline = num(v)
-			if s.st.data.Baseline < 0 {
-				s.st.data.Baseline = 0
+		s.st.mu.Lock()
+		if v, exists := m["name"]; exists {
+			name, ok := v.(string)
+			if !ok {
+				s.st.mu.Unlock()
+				s.badRequest(w, "name 必须是字符串")
+				return
+			}
+			if name != "" {
+				s.st.data.Name = name
 			}
 		}
-		s.st.saveLocked()
-		s.st.mu.Unlock()
-		if v, ok := m["poll_interval"]; ok {
-			s.poll.setInterval(int(num(v)))
+		if v, exists := m["baseline_kwh"]; exists {
+			baseline, ok := v.(float64)
+			if !ok || baseline < 0 {
+				s.st.mu.Unlock()
+				s.badRequest(w, "baseline_kwh 必须是非负数字")
+				return
+			}
+			s.st.data.Baseline = baseline
 		}
-		s.writeJSON(w, 200, map[string]any{"ok": true, "name": s.st.data.Name,
-			"baseline_kwh": round3(s.st.data.Baseline), "poll_interval": s.poll.interval})
+		s.st.saveLocked()
+		name := s.st.data.Name
+		baseline := s.st.data.Baseline
+		s.st.mu.Unlock()
+		if v, exists := m["poll_interval"]; exists {
+			interval, ok := v.(float64)
+			if !ok || interval != math.Trunc(interval) || interval < 5 || interval > 120 {
+				s.badRequest(w, "poll_interval 必须是 5–120 的整数")
+				return
+			}
+			s.poll.setInterval(int(interval))
+		}
+		s.writeJSON(w, 200, map[string]any{"ok": true, "name": name,
+			"baseline_kwh": round3(baseline), "poll_interval": s.poll.getInterval()})
 	case "/api/token":
-		m := s.readJSON(r)
-		raw, _ := m["token"].(string)
-		if raw == "" {
+		m, ok := s.jsonBody(w, r)
+		if !ok {
+			return
+		}
+		raw, ok := m["token"].(string)
+		if !ok || strings.TrimSpace(raw) == "" {
 			s.writeJSON(w, 400, map[string]any{"error": "bad_token", "message": "missing token"})
 			return
 		}
-		if err := s.tokens.setJSON([]byte(raw)); err != nil {
+		var td tokenData
+		if err := json.Unmarshal([]byte(raw), &td); err != nil {
 			s.writeJSON(w, 400, map[string]any{"error": "bad_token", "message": err.Error()})
 			return
 		}
-		devs, err := fetchDevices(s.tokens.access())
+		if len(td.AccessToken) < 50 {
+			s.writeJSON(w, 400, map[string]any{"error": "bad_token", "message": "missing access_token"})
+			return
+		}
+		if strings.TrimSpace(td.RefreshToken) == "" {
+			s.writeJSON(w, 400, map[string]any{"error": "bad_token", "message": "missing refresh_token"})
+			return
+		}
+		// Validate against the cloud BEFORE touching token.json. A typo must
+		// not overwrite a working token and force a full browser login.
+		devs, err := fetchDevices(td.AccessToken)
 		if err != nil {
 			s.writeJSON(w, 400, map[string]any{"error": "bad_token", "message": err.Error()})
 			return
 		}
+		if err := s.tokens.setJSON([]byte(raw)); err != nil {
+			s.writeJSON(w, 500, map[string]any{"error": "save_token", "message": err.Error()})
+			return
+		}
+		s.poll.clearAuth()
+		s.poll.wake()
 		var dev map[string]any
 		for _, d := range devs {
 			if d["device_type"] == "sl_smartplug" {
@@ -1455,7 +1752,6 @@ func (s *appServer) apiPost(w http.ResponseWriter, r *http.Request, path string)
 		if dev == nil && len(devs) > 0 {
 			dev = devs[0]
 		}
-		s.poll.clearAuth()
 		model, _ := dev["model"].(string)
 		sn, _ := dev["sn"].(string)
 		s.writeJSON(w, 200, map[string]any{"ok": true, "model": model, "sn": maskSN(sn)})
@@ -1514,7 +1810,13 @@ func main() {
 		log.Printf("initial password: %s", auth.initial)
 	}
 	log.Printf("sunplug %s listening on %s", version, ln.Addr().String())
-	server := &http.Server{Handler: srv.handler()}
+	server := &http.Server{
+		Handler:           srv.handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
 	go func() {
 		if err := server.Serve(ln); err != nil && err != http.ErrServerClosed {
 			log.Printf("serve: %v", err)

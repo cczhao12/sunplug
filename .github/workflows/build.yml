@@ -25,6 +25,9 @@ jobs:
           [ -z "${unformatted}" ] || { echo "unformatted:"; echo "${unformatted}"; exit 1; }
           go vet ./...
 
+      - name: go test
+        run: CGO_ENABLED=1 go test -race ./...
+
       - name: build FPK
         run: bash scripts/build.sh "0.1.${{ github.run_number }}" amd64
 

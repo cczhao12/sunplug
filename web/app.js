@@ -180,8 +180,8 @@
   }
 
   async function reconcile(target) {
-    for (let i = 0; i < 24; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 250));
+    for (let i = 0; i < 20; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
       try {
         const s = await api("api/state");
         renderState(s);

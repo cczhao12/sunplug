@@ -3,3 +3,7 @@ data*/
 *.fpk
 sunplug-test*
 run*.log
+
+sunplug-base
+*.bad
+*.tmp
