@@ -554,54 +554,101 @@ func isResult9(err error) bool {
 	return errors.As(err, &ce) && strings.Contains(ce.msg, "result=9")
 }
 
-func (c *cloudClient) findTimer(id string) (timerItem, bool, error) {
+func (c *cloudClient) findTimer(id string) (timerItem, int, bool, error) {
 	items, err := c.timers()
 	if err != nil {
-		return timerItem{}, false, err
+		return timerItem{}, -1, false, err
 	}
-	for _, t := range items {
+	for i, t := range items {
 		if idStr(t.TimerID) == id {
-			return t, true, nil
+			return t, i, true, nil
 		}
 	}
-	return timerItem{}, false, nil
+	return timerItem{}, -1, false, nil
 }
 
-// delTimer 删除定时器。部分固件不允许直接删“停用”状态的定时器（result=9）：
-// 必须先把原参数读回来、按原参数置为启用再删。直接 set enabled=1 会把 time
-// 重置成 00:00，这里带上 time/repeat/action，删完立刻消失，不会留下半夜规则。
-func (c *cloudClient) delTimer(id any) error {
-	sid := idStr(id)
-	err := c.timerDel(sid)
-	if err == nil {
-		return nil
+// timerSet 写回定时器参数。固件对 plug_timer_set 的参数形态并不统一，
+// 平铺参数失败时再试 plug_timer_add 同款的 timer JSON 字符串。
+func (c *cloudClient) timerSet(t timerItem, enabled bool) error {
+	en := 0
+	if enabled {
+		en = 1
 	}
-	if !isResult9(err) {
-		return err
-	}
-	t, ok, ferr := c.findTimer(sid)
-	if ferr != nil {
-		return ferr
-	}
-	if !ok {
-		return &cloudError{"定时器已不存在，请刷新列表"}
-	}
-	if _, serr := c.call("plug_timer_set", url.Values{
+	sid := idStr(t.TimerID)
+	_, err1 := c.call("plug_timer_set", url.Values{
 		"index": {"0"}, "timer_id": {sid},
 		"time": {strconv.Itoa(t.Time)}, "repeat": {strconv.Itoa(t.Repeat)},
 		"action": {strconv.Itoa(t.Action)},
-		"enable": {"1"}, "enabled": {"1"},
-	}); serr != nil {
-		return serr
+		"enable": {strconv.Itoa(en)}, "enabled": {strconv.Itoa(en)},
+	})
+	if err1 == nil {
+		return nil
 	}
-	return c.timerDel(sid)
+	payload, _ := json.Marshal(map[string]int{
+		"time": t.Time, "repeat": t.Repeat, "enable": en, "action": t.Action,
+	})
+	_, err2 := c.call("plug_timer_set", url.Values{
+		"index": {"0"}, "timer_id": {sid}, "timer": {string(payload)},
+	})
+	if err2 == nil {
+		return nil
+	}
+	return fmt.Errorf("set 平铺参数[%v] / timer JSON 均失败[%v]", err1, err2)
+}
+
+// delTimer 删除定时器。实测部分固件拒绝删除“停用”状态的定时器（result=9），
+// 直接删、启用后再删、按列表序号删都要试一遍，云端对 set/del 的生效还有延迟，
+// 所以要带退避重试。启用后再删使用的仍是原 time/repeat/action，不会留下 00:00 规则。
+func (c *cloudClient) delTimer(id any) error {
+	sid := idStr(id)
+	attempts := make([]string, 0, 6)
+	note := func(step string, err error) {
+		if err != nil && len(attempts) < 6 {
+			attempts = append(attempts, step+"["+err.Error()+"]")
+		}
+	}
+	try := func(step string, idx int, withID bool) bool {
+		v := url.Values{"index": {strconv.Itoa(idx)}}
+		if withID {
+			v.Set("timer_id", sid)
+		}
+		_, err := c.call("plug_timer_del", v)
+		if err == nil {
+			return true
+		}
+		note(step, err)
+		return false
+	}
+	if try("直接删", 0, true) {
+		return nil
+	}
+	t, pos, found, ferr := c.findTimer(sid)
+	if ferr != nil {
+		note("读列表", ferr)
+	}
+	if found {
+		note("启用", c.timerSet(t, true))
+		if pos >= 0 && try("按序号删", pos, true) {
+			return nil
+		}
+		if pos >= 0 && try("仅序号删", pos, false) {
+			return nil
+		}
+	}
+	for _, d := range []time.Duration{300 * time.Millisecond, 900 * time.Millisecond, 2000 * time.Millisecond} {
+		time.Sleep(d)
+		if try("重试删", 0, true) {
+			return nil
+		}
+	}
+	return &cloudError{"固件拒绝删除（result=9），已试过启用后删除与按序号删除：" + strings.Join(attempts, "；") + "；详情见 GET /api/timers/raw"}
 }
 
 // setTimerEnabled 切换启用状态。plug_timer_set 不可靠（会丢 time），
 // 所以按交接书的建议走“删除 + 用原参数重新添加”。
 func (c *cloudClient) setTimerEnabled(id any, enabled bool) error {
 	sid := idStr(id)
-	t, ok, err := c.findTimer(sid)
+	t, _, ok, err := c.findTimer(sid)
 	if err != nil {
 		return err
 	}
@@ -1729,6 +1776,13 @@ func (s *appServer) api(w http.ResponseWriter, r *http.Request) {
 		}
 		s.poll.setTimers(items)
 		s.writeJSON(w, 200, map[string]any{"items": items})
+	case "/api/timers/raw":
+		raw, err := s.cloud.call("plug_timer_get", url.Values{"index": {"0"}})
+		if err != nil {
+			s.cloudErr(w, err)
+			return
+		}
+		s.writeJSON(w, 200, raw)
 	case "/api/countdown":
 		cd, err := s.cloud.countdown()
 		if err != nil {
