@@ -507,25 +507,41 @@ type sample struct {
 }
 
 type storeData struct {
-	Samples      []sample           `json:"samples"`
-	Hours        map[string]float64 `json:"hours"`
-	Name         string             `json:"name"`
-	Baseline     float64            `json:"baseline_kwh"`
-	PollInterval int                `json:"poll_interval"`
-	PasswordHash string             `json:"password_hash"`
-	Secret       string             `json:"secret"`
+	LastTS        int64              `json:"last_ts"`
+	LastPower     float64            `json:"last_power"`
+	LegacySamples []sample           `json:"samples,omitempty"` // read old 0.1.x stores, never written
+	Hours         map[string]float64 `json:"hours"`
+	Name          string             `json:"name"`
+	Baseline      float64            `json:"baseline_kwh"`
+	PollInterval  int                `json:"poll_interval"`
+	PasswordHash  string             `json:"password_hash"`
+	Secret        string             `json:"secret"`
 }
 
 type store struct {
-	mu   sync.Mutex
-	path string
-	data storeData
+	mu          sync.Mutex
+	path        string
+	data        storeData
+	lastSave    time.Time
+	lastHourKey string
 }
 
 func newStore(path string) *store {
 	s := &store{path: path}
 	if b, err := os.ReadFile(path); err == nil {
 		_ = json.Unmarshal(b, &s.data)
+	}
+	// 0.1.x stored the full 7-day sample array. Migrate the last point and drop
+	// the array: rewriting a growing multi-MB JSON every 10s was pure write
+	// amplification (tens of GB/day at steady state).
+	if s.data.LastTS == 0 && len(s.data.LegacySamples) > 0 {
+		last := s.data.LegacySamples[len(s.data.LegacySamples)-1]
+		s.data.LastTS = last.TS
+		s.data.LastPower = last.Power
+		s.data.LegacySamples = nil
+	}
+	if s.data.LastTS > 0 {
+		s.lastHourKey = time.Unix(s.data.LastTS, 0).In(loc).Format("2006-01-02T15")
 	}
 	if s.data.Hours == nil {
 		s.data.Hours = map[string]float64{}
@@ -559,35 +575,38 @@ func (s *store) saveLocked() {
 func (s *store) addSample(ts int64, power float64, interval int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var prev *sample
-	if len(s.data.Samples) > 0 {
-		p := s.data.Samples[len(s.data.Samples)-1]
-		prev = &p
-	}
-	s.data.Samples = append(s.data.Samples, sample{TS: ts, Power: power})
-	if prev != nil {
-		dt := ts - prev.TS
+	if s.data.LastTS > 0 {
+		dt := ts - s.data.LastTS
 		maxDT := int64(interval * 3)
 		if maxDT < 60 {
 			maxDT = 60
 		}
 		if dt > 0 && dt <= maxDT {
-			wh := (prev.Power + power) / 2 * float64(dt) / 3600
+			wh := (s.data.LastPower + power) / 2 * float64(dt) / 3600
 			key := time.Unix(ts, 0).In(loc).Format("2006-01-02T15")
 			s.data.Hours[key] += wh
 		}
 	}
-	cut := ts - 7*86400
-	if len(s.data.Samples) > 0 {
-		keep := s.data.Samples[:0]
-		for _, x := range s.data.Samples {
-			if x.TS >= cut {
-				keep = append(keep, x)
-			}
-		}
-		s.data.Samples = keep
+	s.data.LastTS = ts
+	s.data.LastPower = power
+
+	// Keep the JSON small and write it at most every 5 minutes (plus on hour
+	// rollover). A crash loses at most five minutes of energy, which is a good
+	// trade against rewriting the file every 10 seconds.
+	key := time.Unix(ts, 0).In(loc).Format("2006-01-02T15")
+	if key != s.lastHourKey || time.Since(s.lastSave) >= 5*time.Minute {
+		s.saveLocked()
+		s.lastSave = time.Now()
+		s.lastHourKey = key
 	}
+}
+
+// Save flushes in-memory state on shutdown.
+func (s *store) Save() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.saveLocked()
+	s.lastSave = time.Now()
 }
 
 func (s *store) sumSince(start time.Time) float64 {
@@ -937,9 +956,6 @@ func (p *poller) run() {
 
 			if syncing && target != nil && on != *target {
 				ts := time.Now().Unix()
-				if el != nil {
-					p.st.addSample(ts, el.PowerW, p.interval)
-				}
 				waiting := time.Since(since) < 2500*time.Millisecond
 				p.mu.Lock()
 				p.state.Online = true
@@ -1438,6 +1454,7 @@ func main() {
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, syscall.SIGTERM, syscall.SIGINT)
 	<-ch
+	st.Save()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = server.Shutdown(ctx)
