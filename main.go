@@ -361,6 +361,25 @@ type timerItem struct {
 	Repeat  int `json:"repeat"`
 	Action  int `json:"action"`
 	Enabled int `json:"enabled"`
+	// 部分固件只回 enable（这正是 add 时我们传的字段），只读 enabled 会把
+	// 启用中的定时器全显示成“已停用”，看门狗也不会武装。读完归一到 Enabled。
+	Enable *int `json:"enable,omitempty"`
+}
+
+// idStr 把云端返回的 timer_id 转成请求要的字符串。
+// 不能用 fmt.Sprint：float64 会变成 1.234567e+06。
+func idStr(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return x
+	case float64:
+		return strconv.FormatInt(int64(x), 10)
+	case json.Number:
+		return x.String()
+	}
+	return fmt.Sprint(v)
 }
 
 type countdownData struct {
@@ -497,6 +516,10 @@ func (c *cloudClient) timers() ([]timerItem, error) {
 		b, _ := json.Marshal(x)
 		var t timerItem
 		if json.Unmarshal(b, &t) == nil {
+			if t.Enable != nil {
+				t.Enabled = *t.Enable
+				t.Enable = nil
+			}
 			out = append(out, t)
 		}
 	}
@@ -521,19 +544,74 @@ func (c *cloudClient) addTimer(timeMin, repeat, action int, enabled bool) (any, 
 	return m["timer_id"], nil
 }
 
+func (c *cloudClient) timerDel(id string) error {
+	_, err := c.call("plug_timer_del", url.Values{"index": {"0"}, "timer_id": {id}})
+	return err
+}
+
+func isResult9(err error) bool {
+	var ce *cloudError
+	return errors.As(err, &ce) && strings.Contains(ce.msg, "result=9")
+}
+
+func (c *cloudClient) findTimer(id string) (timerItem, bool, error) {
+	items, err := c.timers()
+	if err != nil {
+		return timerItem{}, false, err
+	}
+	for _, t := range items {
+		if idStr(t.TimerID) == id {
+			return t, true, nil
+		}
+	}
+	return timerItem{}, false, nil
+}
+
+// delTimer 删除定时器。部分固件不允许直接删“停用”状态的定时器（result=9）：
+// 必须先把原参数读回来、按原参数置为启用再删。直接 set enabled=1 会把 time
+// 重置成 00:00，这里带上 time/repeat/action，删完立刻消失，不会留下半夜规则。
 func (c *cloudClient) delTimer(id any) error {
-	_, err := c.call("plug_timer_del", url.Values{
-		"index": {"0"}, "timer_id": {fmt.Sprint(id)},
-	})
+	sid := idStr(id)
+	err := c.timerDel(sid)
 	if err == nil {
 		return nil
 	}
-	var ce *cloudError
-	if errors.As(err, &ce) && strings.Contains(ce.msg, "result=9") {
-		// Do NOT normalize with plug_timer_set: that resets time to 00:00 and
-		// can leave a live midnight rule if the following delete fails.
-		return &cloudError{"定时器处于停用状态；请先在官方 App 启用或删除，避免被重置为 00:00"}
+	if !isResult9(err) {
+		return err
 	}
+	t, ok, ferr := c.findTimer(sid)
+	if ferr != nil {
+		return ferr
+	}
+	if !ok {
+		return &cloudError{"定时器已不存在，请刷新列表"}
+	}
+	if _, serr := c.call("plug_timer_set", url.Values{
+		"index": {"0"}, "timer_id": {sid},
+		"time": {strconv.Itoa(t.Time)}, "repeat": {strconv.Itoa(t.Repeat)},
+		"action": {strconv.Itoa(t.Action)},
+		"enable": {"1"}, "enabled": {"1"},
+	}); serr != nil {
+		return serr
+	}
+	return c.timerDel(sid)
+}
+
+// setTimerEnabled 切换启用状态。plug_timer_set 不可靠（会丢 time），
+// 所以按交接书的建议走“删除 + 用原参数重新添加”。
+func (c *cloudClient) setTimerEnabled(id any, enabled bool) error {
+	sid := idStr(id)
+	t, ok, err := c.findTimer(sid)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return &cloudError{"定时器已不存在，请刷新列表"}
+	}
+	if err := c.delTimer(sid); err != nil {
+		return err
+	}
+	_, err = c.addTimer(t.Time, t.Repeat, t.Action, enabled)
 	return err
 }
 
@@ -1602,7 +1680,7 @@ func (s *appServer) api(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == http.MethodPost {
 		switch path {
-		case "/api/toggle", "/api/timers", "/api/timers/delete",
+		case "/api/toggle", "/api/timers", "/api/timers/delete", "/api/timers/state",
 			"/api/countdown", "/api/countdown/delete", "/api/config", "/api/led", "/api/token":
 			s.apiPost(w, r, path)
 			return
@@ -1765,6 +1843,34 @@ func (s *appServer) apiPost(w http.ResponseWriter, r *http.Request, path string)
 		items, _ := s.cloud.timers()
 		s.poll.setTimers(items)
 		s.writeJSON(w, 200, map[string]any{"ok": true, "timer_id": id, "items": items})
+	case "/api/timers/state":
+		m, ok := s.jsonBody(w, r)
+		if !ok {
+			return
+		}
+		id, exists := m["timer_id"]
+		if !exists || id == nil {
+			s.badRequest(w, "timer_id 不能为空")
+			return
+		}
+		switch id.(type) {
+		case string, float64:
+		default:
+			s.badRequest(w, "timer_id 必须是字符串或数字")
+			return
+		}
+		enabled, ok := m["enabled"].(bool)
+		if !ok {
+			s.badRequest(w, "enabled 必须是布尔值")
+			return
+		}
+		if err := s.cloud.setTimerEnabled(id, enabled); err != nil {
+			s.cloudErr(w, err)
+			return
+		}
+		items, _ := s.cloud.timers()
+		s.poll.setTimers(items)
+		s.writeJSON(w, 200, map[string]any{"ok": true, "items": items})
 	case "/api/timers/delete":
 		m, ok := s.jsonBody(w, r)
 		if !ok {

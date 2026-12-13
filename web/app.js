@@ -381,6 +381,7 @@
           <div class="muted">${enabled ? "启用中" : "已停用"}</div>
         </div>
         <div class="timer-actions">
+          <button data-act="state">${enabled ? "停用" : "启用"}</button>
           <button data-act="del">删除</button>
         </div>
       </div>`;
@@ -419,12 +420,22 @@
     const item = btn.closest(".timer-item");
     const id = item?.dataset.id;
     if (!id) return;
+    const act = btn.dataset.act;
+    const cur = state.timers.find((t) => String(t.timer_id) === String(id));
     try {
-      const r = await api("api/timers/delete", { method: "POST", body: { timer_id: id } });
-      state.timers = r.items || [];
+      if (act === "del") {
+        const r = await api("api/timers/delete", { method: "POST", body: { timer_id: id } });
+        state.timers = r.items || [];
+      } else {
+        // 后端走“删除 + 原参数重建”：固件的 plug_timer_set 会把 time 重置成 00:00
+        const enabled = !(cur && Number(cur.enabled) === 1);
+        const r = await api("api/timers/state", { method: "POST", body: { timer_id: id, enabled } });
+        state.timers = r.items || [];
+      }
       renderTimers();
+      banner("");
     } catch (err) {
-      banner(`删除定时失败：${err.message}`, true);
+      banner(`${act === "del" ? "删除" : "切换"}定时失败：${err.message}`, true);
     }
   }
 
