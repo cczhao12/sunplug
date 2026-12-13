@@ -211,3 +211,17 @@ button.small { background: transparent; border: 1px solid var(--line); color: va
   .modal { align-items: center; }
   .modal-card { border-radius: 20px; }
 }
+
+/* iOS time/number inputs can keep a UA content-box or intrinsic min-width;
+   force them to fit the card instead of overflowing to the right. */
+input, select, textarea { box-sizing: border-box; max-width: 100%; }
+#timerForm label { width: 100%; max-width: 100%; }
+#timerTime {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  font-size: 16px;
+}
+input[type="time"] { min-width: 0; }
