@@ -568,38 +568,94 @@ func (c *cloudClient) findTimer(id string) (timerItem, int, bool, error) {
 }
 
 // rewriteTimer 改写定时器（启用/停用/恢复时间）。
-// 教训：平铺参数的 plug_timer_set 会被固件忽略 time、直接写成 00:00，
-// 所以这里只用 plug_timer_add 同款的 timer JSON 字符串，并且写完必须回读校验。
+// 实测：plug_timer_set 带 timer JSON 会返回成功但回读不改（或把 timer_id 换掉）；
+// 平铺参数会写坏 time。所以这里逐个参数形态试，每次都回读校验，
+// 全部失败时把云端原始列表带进报错，不再盲试。
 func (c *cloudClient) rewriteTimer(t timerItem, enabled bool) error {
 	en := 0
 	if enabled {
 		en = 1
 	}
 	sid := idStr(t.TimerID)
+	steps := make([]string, 0, 6)
+
+	failed := func(step string, err error) {
+		if err == nil {
+			err = fmt.Errorf("回读未生效")
+		}
+		if len(steps) < 6 {
+			steps = append(steps, step+"["+err.Error()+"]")
+		}
+	}
+
 	payload, _ := json.Marshal(map[string]any{
 		"time": t.Time, "repeat": t.Repeat, "enable": en, "action": t.Action,
 	})
-	_, err1 := c.call("plug_timer_set", url.Values{
+
+	// A: timer JSON
+	_, e := c.call("plug_timer_set", url.Values{
 		"index": {"0"}, "timer_id": {sid}, "timer": {string(payload)},
 	})
-	if verr := c.verifyTimer(sid, t.Time, t.Repeat, en); verr == nil {
+	if c.verifyTimer(sid, t.Time, t.Repeat, en) == nil {
 		return nil
 	}
-	// set 没生效时按“同参数重建”兜底：时间/星期/动作都原样带上
-	_, err2 := c.call("plug_timer_add", url.Values{
-		"index": {"0"}, "timer": {string(payload)},
+	failed("set(timerJSON)", e)
+
+	// B: 平铺参数（time 一定带上，避免被写成 00:00）
+	_, e = c.call("plug_timer_set", url.Values{
+		"index": {"0"}, "timer_id": {sid},
+		"time": {strconv.Itoa(t.Time)}, "repeat": {strconv.Itoa(t.Repeat)},
+		"action": {strconv.Itoa(t.Action)}, "enable": {strconv.Itoa(en)},
 	})
-	if verr := c.verifyTimer("", t.Time, t.Repeat, en); verr == nil {
-		if err1 != nil || err2 != nil {
-			// 重建成功，清掉旧条目里时间被写坏的那条（删不掉就留着，不影响新条目）
-			_ = err1
-		}
+	if c.verifyTimer(sid, t.Time, t.Repeat, en) == nil {
 		return nil
 	}
-	return fmt.Errorf("固件没有接受改写（set=%v add=%v），时间/启用状态可能被写成 00:00；请在官方 App 里处理", err1, err2)
+	failed("set(flat)", e)
+
+	// C: 只按“序号”寻址 + 平铺参数（部分固件的 index 是列表位序，不认 timer_id）
+	if pos, ok := c.timerPos(sid); ok {
+		_, e = c.call("plug_timer_set", url.Values{
+			"index": {strconv.Itoa(pos)},
+			"time":  {strconv.Itoa(t.Time)}, "repeat": {strconv.Itoa(t.Repeat)},
+			"action": {strconv.Itoa(t.Action)}, "enable": {strconv.Itoa(en)},
+		})
+		if c.verifyTimer(sid, t.Time, t.Repeat, en) == nil {
+			return nil
+		}
+		failed("set(序号+flat)", e)
+		_, e = c.call("plug_timer_set", url.Values{
+			"index": {strconv.Itoa(pos)}, "timer": {string(payload)},
+		})
+		if c.verifyTimer(sid, t.Time, t.Repeat, en) == nil {
+			return nil
+		}
+		failed("set(序号+JSON)", e)
+	}
+
+	// D: timer_id 放进 timer JSON 里，参数只留 index
+	withID := map[string]any{
+		"timer_id": sid, "time": t.Time, "repeat": t.Repeat,
+		"enable": en, "action": t.Action,
+	}
+	b2, _ := json.Marshal(withID)
+	_, e = c.call("plug_timer_set", url.Values{"index": {"0"}, "timer": {string(b2)}})
+	if c.verifyTimer(sid, t.Time, t.Repeat, en) == nil {
+		return nil
+	}
+	failed("set(idJSON)", e)
+
+	// E: 同参数重建（会多一条，但至少状态是对的；旧条目删不掉就留着）
+	_, e = c.call("plug_timer_add", url.Values{"index": {"0"}, "timer": {string(payload)}})
+	if c.verifyTimer("", t.Time, t.Repeat, en) == nil {
+		return nil
+	}
+	failed("add", e)
+
+	return &cloudError{"改写定时器失败：" + strings.Join(steps, "；") + "；当前列表=" + c.rawTimersBrief()}
 }
 
-// verifyTimer 回读校验：sid 非空时按 id 找，否则按 时间+星期 找。
+// verifyTimer 回读校验：sid 非空时优先按 id 找，找不到再按 时间+星期+启用 匹配
+// （部分固件 plug_timer_set 会重建条目并换掉 timer_id）。
 func (c *cloudClient) verifyTimer(sid string, timeMin, repeat, en int) error {
 	items, err := c.timers()
 	if err != nil {
@@ -613,45 +669,76 @@ func (c *cloudClient) verifyTimer(sid string, timeMin, repeat, en int) error {
 			return nil
 		}
 	}
+	if sid != "" {
+		for _, it := range items {
+			if it.Time == timeMin && it.Repeat == repeat && it.Enabled == en {
+				return nil
+			}
+		}
+	}
 	return fmt.Errorf("回读未生效")
 }
 
-// delTimer 删除定时器。
-// 实测 plug_timer_del 对这批定时器一直回 result=9（换 index 寻址会回 result=5），
-// 所以这里把“全参数”“timer JSON”“纯序号”几种形态都试一遍。
-// 注意：绝不能在删除前用平铺 plug_timer_set 去“启用”，那会把 time 写成 00:00。
+func (c *cloudClient) timerPos(sid string) (int, bool) {
+	items, err := c.timers()
+	if err != nil {
+		return 0, false
+	}
+	for i, it := range items {
+		if idStr(it.TimerID) == sid {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+func (c *cloudClient) rawTimersBrief() string {
+	items, err := c.timers()
+	if err != nil {
+		return "读取失败:" + err.Error()
+	}
+	b, _ := json.Marshal(items)
+	out := string(b)
+	if len(out) > 700 {
+		out = out[:700] + "…"
+	}
+	return out
+}
+
+// setTimerEnabled 切换启用状态。plug_timer_set 不可靠（会丢 time），
+// 所以按交接书的建议走“删除 + 用原参数重新添加”。
+// delTimer 删除定时器。实测部分固件对某些定时器恒回 result=9，
+// 因此把全参数 / timer JSON / 纯序号三种形态都试，仍失败则给出原始列表。
 func (c *cloudClient) delTimer(id any) error {
 	sid := idStr(id)
-	codes := make([]string, 0, 12)
+	steps := make([]string, 0, 8)
 	note := func(step string, err error) {
-		if err == nil || len(codes) >= 12 {
+		if err == nil || len(steps) >= 8 {
 			return
 		}
 		msg := err.Error()
 		if i := strings.LastIndex(msg, "result="); i >= 0 {
 			msg = msg[i:]
 		}
-		codes = append(codes, step+"→"+msg)
+		steps = append(steps, step+"→"+msg)
 	}
 	t, _, found, ferr := c.findTimer(sid)
 	note("读列表", ferr)
 
-	full := url.Values{"index": {"0"}, "timer_id": {sid}}
+	v := url.Values{"index": {"0"}, "timer_id": {sid}}
 	if found {
-		full.Set("time", strconv.Itoa(t.Time))
-		full.Set("repeat", strconv.Itoa(t.Repeat))
-		full.Set("action", strconv.Itoa(t.Action))
+		v.Set("time", strconv.Itoa(t.Time))
+		v.Set("repeat", strconv.Itoa(t.Repeat))
+		v.Set("action", strconv.Itoa(t.Action))
 	}
-	try := func(step string, v url.Values) bool {
-		_, err := c.call("plug_timer_del", v)
-		if err == nil {
-			return true
+	try := func(step string, q url.Values) bool {
+		if _, err := c.call("plug_timer_del", q); err != nil {
+			note(step, err)
+			return false
 		}
-		note(step, err)
-		return false
+		return true
 	}
-
-	if try("删(全参数)", full) {
+	if try("删(全参数)", v) {
 		return nil
 	}
 	if found {
@@ -663,21 +750,19 @@ func (c *cloudClient) delTimer(id any) error {
 		}
 	}
 	for i := 0; i < 4; i++ {
-		if try("删(纯序号"+strconv.Itoa(i)+")", url.Values{"index": {strconv.Itoa(i)}}) {
+		if try("删(序号"+strconv.Itoa(i)+")", url.Values{"index": {strconv.Itoa(i)}}) {
 			return nil
 		}
 	}
-	for _, d := range []time.Duration{300 * time.Millisecond, 1200 * time.Millisecond} {
+	for _, d := range []time.Duration{400 * time.Millisecond, 1500 * time.Millisecond} {
 		time.Sleep(d)
-		if try("重试删", full) {
+		if try("重试删", v) {
 			return nil
 		}
 	}
-	return &cloudError{"固件拒绝删除（result=9）：" + strings.Join(codes, "；")}
+	return &cloudError{"删除定时器失败：" + strings.Join(steps, "；") + "；当前列表=" + c.rawTimersBrief()}
 }
 
-// setTimerEnabled 切换启用状态。plug_timer_set 不可靠（会丢 time），
-// 所以按交接书的建议走“删除 + 用原参数重新添加”。
 func (c *cloudClient) setTimerEnabled(id any, enabled bool) error {
 	sid := idStr(id)
 	t, _, ok, err := c.findTimer(sid)
