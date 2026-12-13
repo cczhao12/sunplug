@@ -602,9 +602,9 @@ func (c *cloudClient) timerSet(t timerItem, enabled bool) error {
 // “启用后删除”之间做二次确认（回读列表看 enable 是否真的写进去了）+ 退避重试。
 func (c *cloudClient) delTimer(id any) error {
 	sid := idStr(id)
-	codes := make([]string, 0, 8)
+	codes := make([]string, 0, 12)
 	note := func(step string, err error) {
-		if err == nil || len(codes) >= 8 {
+		if err == nil || len(codes) >= 12 {
 			return
 		}
 		msg := err.Error()
@@ -671,7 +671,25 @@ func (c *cloudClient) delTimer(id any) error {
 			return nil
 		}
 	}
-	return &cloudError{"固件拒绝删除（result=9）：" + strings.Join(codes, "；") + "；原始返回见 GET /api/timers/raw"}
+	// 探测其它可能的删除 api 名：若返回“未知接口”而非 result=9，说明我们 api 名用错了
+	for _, api := range []string{"plug_timer_remove", "plug_timer_delete"} {
+		_, perr := c.call(api, url.Values{"index": {"0"}, "timer_id": {sid}})
+		if perr == nil {
+			return nil
+		}
+		note(api, perr)
+	}
+
+	// 兜底把原始定时器结构塞进报错里，省得用户再去翻接口
+	raw := ""
+	if items, rerr := c.timers(); rerr == nil {
+		b, _ := json.Marshal(items)
+		raw = string(b)
+		if len(raw) > 700 {
+			raw = raw[:700] + "…"
+		}
+	}
+	return &cloudError{"删除失败：" + strings.Join(codes, "；") + "；原始列表=" + raw}
 }
 
 // setTimerEnabled 切换启用状态。plug_timer_set 不可靠（会丢 time），
