@@ -408,7 +408,13 @@
       renderTimers();
       $("#timerForm").classList.add("hidden");
       $("#addTimerBtn").classList.remove("hidden");
-      banner("");
+      if (r.pending) {
+        banner(r.message || "已创建，云端同步中…");
+        setTimeout(loadTimers, 1500);
+        setTimeout(loadTimers, 3500);
+      } else {
+        banner("");
+      }
     } catch (err) {
       banner(`添加定时失败：${err.message}`, true);
     }
@@ -422,25 +428,39 @@
     if (!id) return;
     const act = btn.dataset.act;
     const cur = state.timers.find((t) => String(t.timer_id) === String(id));
+    btn.disabled = true;
     try {
       if (act === "del") {
         const r = await api("api/timers/delete", { method: "POST", body: { timer_id: id } });
         state.timers = r.items || [];
+        renderTimers();
+        banner(r.pending ? (r.message || "已提交删除，云端同步中…") : "");
       } else {
-        // 后端走“删除 + 原参数重建”：固件的 plug_timer_set 会把 time 重置成 00:00
         const enabled = !(cur && Number(cur.enabled) === 1);
         const r = await api("api/timers/state", { method: "POST", body: { timer_id: id, enabled } });
         state.timers = r.items || [];
+        renderTimers();
+        banner(r.pending ? (r.message || "已提交，云端同步中…") : "");
       }
-      renderTimers();
-      banner("");
-      // 云端写后同步有延迟，隔一会儿再拉一次，避免界面停在旧状态
-      setTimeout(loadTimers, 2000);
-      setTimeout(loadTimers, 5000);
+      watchTimerChange(act === "del" ? null : id);
     } catch (err) {
       banner(`${act === "del" ? "删除" : "切换"}定时失败：${err.message}`, true);
-      setTimeout(loadTimers, 2000);
+    } finally {
+      btn.disabled = false;
     }
+  }
+
+  // 云端写后同步慢，别让用户干等：后台拉几次，稳定了就把提示收掉
+  function watchTimerChange(id) {
+    let n = 0;
+    const tick = async () => {
+      n += 1;
+      await loadTimers();
+      const gone = id && !state.timers.some((t) => String(t.timer_id) === String(id));
+      if (gone || n >= 8) { banner(""); return; }
+      setTimeout(tick, n < 4 ? 700 : 1500);
+    };
+    setTimeout(tick, 700);
   }
 
   async function loadCountdown() {

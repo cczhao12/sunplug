@@ -567,96 +567,33 @@ func (c *cloudClient) findTimer(id string) (timerItem, int, bool, error) {
 	return timerItem{}, -1, false, nil
 }
 
-// rewriteTimer 改写定时器（启用/停用/恢复时间）。
-// 关键教训：云端写接口回 nil（提交成功）后，plug_timer_get 会有一段时间仍是旧值，
-// 立即回读会误判“未生效”并触发一连串补救写，反而把 time 写坏。
-// 所以：只要某个形态回 nil，就只做带等待的回读，不再叠加其它形态。
+// timerSetSubmit 只负责提交改写，不做回读。
+// 实测只有 timerJSON 形态真正被固件接受（平铺形态会把 time 写成 00:00）。
+func (c *cloudClient) timerSetSubmit(t timerItem, timeMin, repeat, action, en int) error {
+	sid := idStr(t.TimerID)
+	payload, _ := json.Marshal(map[string]any{
+		"time": timeMin, "repeat": repeat, "enable": en, "action": action,
+	})
+	_, err := c.call("plug_timer_set", url.Values{
+		"index": {"0"}, "timer_id": {sid}, "timer": {string(payload)},
+	})
+	return err
+}
+
+// clearTimer 把定时器时间清零：固件只允许删 time=0 的条目，
+// 所以“删除”的正确顺序是先清零、再删除（这也解释了界面先跳 00:00）。
+func (c *cloudClient) clearTimer(t timerItem) error {
+	return c.timerSetSubmit(t, 0, 0, 0, 0)
+}
+
+// rewriteTimer 启用/停用。提交成功即返回，回读交给调用方短暂确认，
+// 不再叠加多种写法（之前那样会把 time 写坏、也拖慢到好几秒）。
 func (c *cloudClient) rewriteTimer(t timerItem, enabled bool) error {
 	en := 0
 	if enabled {
 		en = 1
 	}
-	sid := idStr(t.TimerID)
-	payload, _ := json.Marshal(map[string]any{
-		"time": t.Time, "repeat": t.Repeat, "enable": en, "action": t.Action,
-	})
-
-	steps := make([]string, 0, 6)
-	note := func(step string, err error) {
-		if err == nil || len(steps) >= 6 {
-			return
-		}
-		msg := err.Error()
-		if i := strings.LastIndex(msg, "result="); i >= 0 {
-			msg = msg[i:]
-		}
-		steps = append(steps, step+"→"+msg)
-	}
-
-	// 提交成功就进入等待回读，拿到确认即返回
-	confirm := func(step string) error {
-		if err := c.verifyTimerWait(sid, t.Time, t.Repeat, en); err == nil {
-			return nil
-		} else {
-			return fmt.Errorf("已提交(%s)，但云端迟迟未同步（%v）", step, err)
-		}
-	}
-
-	if _, err := c.call("plug_timer_set", url.Values{
-		"index": {"0"}, "timer_id": {sid}, "timer": {string(payload)},
-	}); err == nil {
-		return confirm("timerJSON")
-	} else {
-		note("set(timerJSON)", err)
-	}
-
-	if _, err := c.call("plug_timer_set", url.Values{
-		"index": {"0"}, "timer_id": {sid},
-		"time": {strconv.Itoa(t.Time)}, "repeat": {strconv.Itoa(t.Repeat)},
-		"action": {strconv.Itoa(t.Action)}, "enable": {strconv.Itoa(en)},
-	}); err == nil {
-		return confirm("flat")
-	} else {
-		note("set(flat)", err)
-	}
-
-	if pos, ok := c.timerPos(sid); ok {
-		if _, err := c.call("plug_timer_set", url.Values{
-			"index": {strconv.Itoa(pos)},
-			"time":  {strconv.Itoa(t.Time)}, "repeat": {strconv.Itoa(t.Repeat)},
-			"action": {strconv.Itoa(t.Action)}, "enable": {strconv.Itoa(en)},
-		}); err == nil {
-			return confirm("序号+flat")
-		} else {
-			note("set(序号+flat)", err)
-		}
-	}
-
-	if _, err := c.call("plug_timer_add", url.Values{
-		"index": {"0"}, "timer": {string(payload)},
-	}); err == nil {
-		if err := c.verifyTimerWait("", t.Time, t.Repeat, en); err == nil {
-			// 重建成功：旧条目若还在且时间已被写坏，尝试删掉（删不掉就留着，不阻塞）
-			return nil
-		}
-	} else {
-		note("add", err)
-	}
-
-	return &cloudError{"改写定时器失败（写操作被拒或未同步）：" + strings.Join(steps, "；") +
-		"；当前列表=" + c.rawTimersBrief() + "。如果官方 App 也改不动这条，说明是设备/云端侧问题，不是本应用的问题"}
-}
-
-// verifyTimerWait 云端写后有同步延迟，带等待地回读，最多约 5 秒。
-func (c *cloudClient) verifyTimerWait(sid string, timeMin, repeat, en int) error {
-	var last error
-	for _, d := range []time.Duration{200 * time.Millisecond, 600 * time.Millisecond, 1200 * time.Millisecond, 2500 * time.Millisecond} {
-		time.Sleep(d)
-		if last = c.verifyTimer(sid, timeMin, repeat, en); last == nil {
-			return nil
-		}
-	}
-	return last
+	return c.timerSetSubmit(t, t.Time, t.Repeat, t.Action, en)
 }
 
 // verifyTimer 回读校验：优先按 id 找，找不到再按 时间+星期+启用 匹配
@@ -697,6 +634,19 @@ func (c *cloudClient) timerPos(sid string) (int, bool) {
 	return 0, false
 }
 
+// verifyTimerWait 云端写后有同步延迟，带等待地回读，最多约 1.2 秒。
+// 超过这个仍看不到变化说明是云端同步慢，调用方按“已提交”处理，不再重写。
+func (c *cloudClient) verifyTimerWait(sid string, timeMin, repeat, en int) error {
+	var last error
+	for _, d := range []time.Duration{200 * time.Millisecond, 400 * time.Millisecond, 600 * time.Millisecond} {
+		time.Sleep(d)
+		if last = c.verifyTimer(sid, timeMin, repeat, en); last == nil {
+			return nil
+		}
+	}
+	return last
+}
+
 func (c *cloudClient) rawTimersBrief() string {
 	items, err := c.timers()
 	if err != nil {
@@ -710,74 +660,81 @@ func (c *cloudClient) rawTimersBrief() string {
 	return out
 }
 
-// setTimerEnabled 切换启用状态。plug_timer_set 不可靠（会丢 time），
-// 所以按交接书的建议走“删除 + 用原参数重新添加”。
-// delTimer 删除定时器。实测部分固件对某些定时器恒回 result=9，
-// 因此把全参数 / timer JSON / 纯序号三种形态都试，仍失败则给出原始列表。
-func (c *cloudClient) delTimer(id any) error {
-	sid := idStr(id)
-	steps := make([]string, 0, 8)
-	note := func(step string, err error) {
-		if err == nil || len(steps) >= 8 {
+// retryTimerFix 在后台补做云端同步慢时没完成的写操作，最多重试 3 轮。
+func (s *appServer) retryTimerFix(sid, kind string, enabled bool) {
+	for _, d := range []time.Duration{4 * time.Second, 9 * time.Second, 18 * time.Second} {
+		time.Sleep(d)
+		var pending bool
+		var err error
+		switch kind {
+		case "delete":
+			pending, err = s.cloud.delTimer(sid)
+		default:
+			pending, err = s.cloud.setTimerEnabled(sid, enabled)
+		}
+		if err == nil && !pending {
+			if items, e := s.cloud.timers(); e == nil {
+				s.poll.setTimers(items)
+			}
 			return
 		}
-		msg := err.Error()
-		if i := strings.LastIndex(msg, "result="); i >= 0 {
-			msg = msg[i:]
-		}
-		steps = append(steps, step+"→"+msg)
 	}
-	t, _, found, ferr := c.findTimer(sid)
-	note("读列表", ferr)
-
-	v := url.Values{"index": {"0"}, "timer_id": {sid}}
-	if found {
-		v.Set("time", strconv.Itoa(t.Time))
-		v.Set("repeat", strconv.Itoa(t.Repeat))
-		v.Set("action", strconv.Itoa(t.Action))
-	}
-	try := func(step string, q url.Values) bool {
-		if _, err := c.call("plug_timer_del", q); err != nil {
-			note(step, err)
-			return false
-		}
-		return true
-	}
-	if try("删(全参数)", v) {
-		return nil
-	}
-	if found {
-		payload, _ := json.Marshal(map[string]any{
-			"time": t.Time, "repeat": t.Repeat, "enable": t.Enabled, "action": t.Action,
-		})
-		if try("删(timerJSON)", url.Values{"index": {"0"}, "timer_id": {sid}, "timer": {string(payload)}}) {
-			return nil
-		}
-	}
-	for i := 0; i < 4; i++ {
-		if try("删(序号"+strconv.Itoa(i)+")", url.Values{"index": {strconv.Itoa(i)}}) {
-			return nil
-		}
-	}
-	for _, d := range []time.Duration{1000 * time.Millisecond, 3000 * time.Millisecond, 6000 * time.Millisecond} {
-		time.Sleep(d)
-		if try("重试删", v) {
-			return nil
-		}
-	}
-	return &cloudError{"删除定时器失败（云端/设备拒绝）：" + strings.Join(steps, "；") + "；当前列表=" + c.rawTimersBrief() + "。若官方 App 也删不掉，属设备侧问题"}
 }
 
-func (c *cloudClient) setTimerEnabled(id any, enabled bool) error {
+// delTimer 删除定时器。固件只允许删 time=0 的条目，所以顺序是：
+// 先把 time 清零（timerJSON 形态）→ 短暂等待清单同步 → 反复尝试删除。
+// 全部试完仍未成功则返回 pending=true，由后台重试，前端不用干等。
+func (c *cloudClient) delTimer(id any) (bool, error) {
+	sid := idStr(id)
+	t, _, found, err := c.findTimer(sid)
+	if err != nil {
+		return false, err
+	}
+	if !found {
+		return false, nil
+	}
+	if t.Time != 0 {
+		if err := c.clearTimer(t); err != nil {
+			return false, &cloudError{"删除前置（清零时间）失败：" + err.Error()}
+		}
+		for _, d := range []time.Duration{300 * time.Millisecond, 500 * time.Millisecond, 800 * time.Millisecond} {
+			time.Sleep(d)
+			if cur, _, ok, _ := c.findTimer(sid); ok && cur.Time == 0 {
+				break
+			}
+		}
+	}
+	for _, d := range []time.Duration{0, 400 * time.Millisecond, 800 * time.Millisecond, 1200 * time.Millisecond} {
+		if d > 0 {
+			time.Sleep(d)
+		}
+		if _, e := c.call("plug_timer_del", url.Values{"index": {"0"}, "timer_id": {sid}}); e == nil {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func (c *cloudClient) setTimerEnabled(id any, enabled bool) (bool, error) {
 	sid := idStr(id)
 	t, _, ok, err := c.findTimer(sid)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !ok {
-		return &cloudError{"定时器已不存在，请刷新列表"}
+		return false, &cloudError{"定时器已不存在，请刷新列表"}
 	}
-	return c.rewriteTimer(t, enabled)
+	if err := c.rewriteTimer(t, enabled); err != nil {
+		return false, err
+	}
+	en := 0
+	if enabled {
+		en = 1
+	}
+	if c.verifyTimerWait(sid, t.Time, t.Repeat, en) == nil {
+		return false, nil
+	}
+	return true, nil // 已提交，等云端同步
 }
 
 func (c *cloudClient) countdown() (countdownData, error) {
@@ -2012,6 +1969,22 @@ func (s *appServer) apiPost(w http.ResponseWriter, r *http.Request, path string)
 			s.cloudErr(w, err)
 			return
 		}
+		// 固件 add 之后默认是停用态，这里补提交一次启用，
+		// 否则新建完在列表里还是灰的，得再手动点一次。
+		if enabled {
+			if sid := idStr(id); sid != "" {
+				if t, _, ok, e := s.cloud.findTimer(sid); e == nil && ok {
+					if e := s.cloud.rewriteTimer(t, true); e != nil {
+						banner := "新建成功，但启用未提交：" + e.Error()
+						items, _ := s.cloud.timers()
+						s.poll.setTimers(items)
+						s.writeJSON(w, 202, map[string]any{"ok": true, "pending": true,
+							"message": banner, "timer_id": sid, "items": items})
+						return
+					}
+				}
+			}
+		}
 		items, _ := s.cloud.timers()
 		s.poll.setTimers(items)
 		s.writeJSON(w, 200, map[string]any{"ok": true, "timer_id": id, "items": items})
@@ -2036,12 +2009,19 @@ func (s *appServer) apiPost(w http.ResponseWriter, r *http.Request, path string)
 			s.badRequest(w, "enabled 必须是布尔值")
 			return
 		}
-		if err := s.cloud.setTimerEnabled(id, enabled); err != nil {
+		pending, err := s.cloud.setTimerEnabled(id, enabled)
+		if err != nil {
 			s.cloudErr(w, err)
 			return
 		}
 		items, _ := s.cloud.timers()
 		s.poll.setTimers(items)
+		if pending {
+			go s.retryTimerFix(idStr(id), "state", enabled)
+			s.writeJSON(w, 202, map[string]any{"ok": true, "pending": true,
+				"message": "已提交，云端同步中…", "items": items})
+			return
+		}
 		s.writeJSON(w, 200, map[string]any{"ok": true, "items": items})
 	case "/api/timers/delete":
 		m, ok := s.jsonBody(w, r)
@@ -2063,12 +2043,19 @@ func (s *appServer) apiPost(w http.ResponseWriter, r *http.Request, path string)
 			s.badRequest(w, "timer_id 不能为空")
 			return
 		}
-		if err := s.cloud.delTimer(id); err != nil {
+		pending, err := s.cloud.delTimer(id)
+		if err != nil {
 			s.cloudErr(w, err)
 			return
 		}
 		items, _ := s.cloud.timers()
 		s.poll.setTimers(items)
+		if pending {
+			go s.retryTimerFix(idStr(id), "delete", false)
+			s.writeJSON(w, 202, map[string]any{"ok": true, "pending": true,
+				"message": "已清零并提交删除，云端同步中…", "items": items})
+			return
+		}
 		s.writeJSON(w, 200, map[string]any{"ok": true, "items": items})
 	case "/api/countdown":
 		m, ok := s.jsonBody(w, r)

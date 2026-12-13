@@ -80,7 +80,9 @@ push 到 `main` 或手动触发 `build-fpk`，会：
 
 - 云端控制；断网不可用（官方 App 同样）。
 - 定时器 `repeat` 位序按 **bit0=周日 … bit6=周六** 推断；若实际动作星期不符，改 `web/app.js` 的位序。
-- 部分固件对“停用”的定时器 `plug_timer_del` 返回 `result=9`；本版**不再**用 `plug_timer_set enabled=1` 做前置（那会把 time 重置为 00:00），而是返回明确错误，请在官方 App 启用或删除。
+- 该固件只允许删除 `time=0` 的定时器，直接删活跃规则会回 `result=9`。所以删除流程是“先用 `timerJSON` 形态把 time 清零，再 `plug_timer_del`”，并允许后台重试。
+- 改写定时器只认 `plug_timer_set` + `timer` JSON 字符串；平铺参数（time/repeat/action/enable）会被固件忽略并把 time 写成 00:00，代码里已禁用该形态。
+- 云端写接口回 nil 后 `plug_timer_get` 有同步延迟（数秒），因此写操作提交成功即返回 202 + `pending`，前端轮询刷新，不再阻塞等待。
 - 设备 SN 默认 `001636417088`，可用 `SUNPLUG_SN` 覆盖；当前仍按单设备设计。
 - 统计从部署开始，本地 10 秒采样积分；可在设置里填“累计基线 kWh”。
 - 小时曲线保留最近 90 天；更早的只计入 `total_wh` 累计，不再逐日展示。
