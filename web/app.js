@@ -8,10 +8,11 @@
     mode: "day",
     authRequired: true,
     timers: [],
-    countdown: null,
+    cd: null,          // { remain, at, total, action }：at 是客户端时间锚点
+    cdShown: 0,        // 已展示到的最小秒数，保证数字只减不增
+    cdFired: false,    // 这一段倒计时是否已做过“到点”处理
     countdownBusy: false,
-    serverTime: 0,
-    serverOffset: 0,
+    optimistic: null,  // { on, at }：倒计时到点后先摆好开关，等后端确认
     pollTimer: null,
     busy: false,
     toggling: false,
@@ -35,6 +36,36 @@
   function maskSn(sn) {
     if (!sn) return "—";
     return sn.length > 8 ? `${sn.slice(0, 4)}****${sn.slice(-4)}` : sn;
+  }
+
+  // ---- 倒计时：本地锚点 + 单调递减 ----
+  function countdownLeft() {
+    const cd = state.cd;
+    if (!cd) return 0;
+    return Math.max(0, cd.remain - (Date.now() / 1000 - cd.at));
+  }
+
+  // 服务端给的是“采样那一刻”的剩余秒数（已按它自己的时钟折算），这里只负责从
+  // 这一刻起自己数，不再依赖 server_time，也就不会因为回包早晚而抖。
+  function applyCountdown(cd, exact) {
+    const remain = Number(cd && cd.count) || 0;
+    if (!cd || remain <= 0) {
+      state.cd = null;
+      state.cdShown = 0;
+      state.cdFired = false;
+      return;
+    }
+    const total = Number(cd.total) || remain;
+    const action = Number(cd.action) || 0;
+    const prev = state.cd;
+    // 本端刚设置 / total 变了 / 明显变大：视为新的一段，重置显示下限
+    const restarted = exact || !prev || remain > state.cdShown + 30 ||
+      Math.abs(total - (prev.total || 0)) > 2;
+    state.cd = { remain, at: Date.now() / 1000, total, action };
+    if (restarted) {
+      state.cdShown = remain;
+      state.cdFired = false;
+    }
   }
 
   async function api(path, opts = {}) {
@@ -102,6 +133,13 @@
     }
   }
 
+  function paintPower(on, syncing) {
+    $("#powerLabel").textContent = syncing
+      ? (on ? "正在开启…" : "正在关闭…")
+      : (on === true ? "已开启" : on === false ? "已关闭" : "未知");
+    $("#toggleBtn").classList.toggle("on", on === true);
+  }
+
   function renderState(s) {
     $("#plugName").textContent = s.name || "插座";
     $("#subtitle").textContent = `${s.model || "—"} · ${maskSn(s.sn)}`;
@@ -112,18 +150,26 @@
     state.authRequired = s.auth_required !== false;
     $("#logoutBtn").classList.toggle("hidden", !state.authRequired);
 
-    const on = s.on;
     const syncing = !!s.syncing;
-    $("#powerLabel").textContent = syncing
-      ? (on ? "正在开启…" : "正在关闭…")
-      : (on === true ? "已开启" : on === false ? "已关闭" : "未知");
+    let on = s.on;
+    // 倒计时到点后本端先按结果摆好开关；后端还没回读到确定值时沿用这个目标，
+    // 免得云端缓存慢一拍就把开关弹回去。
+    if (state.optimistic) {
+      if (Date.now() - state.optimistic.at >= 30000) {
+        state.optimistic = null;
+      } else if (syncing || on === null || on === undefined) {
+        on = state.optimistic.on;
+      } else {
+        state.optimistic = null;
+      }
+    }
+    paintPower(on, syncing);
     $("#powerW").textContent = on === false ? "0" : num(s.power_w, 1);
     $("#voltage").textContent = s.online ? num(s.voltage_v, 1) : "—";
     $("#current").textContent = s.online ? num(s.current_a, 3) : "—";
     $("#updated").textContent = timeStr(s.last_update);
 
     const sw = $("#toggleBtn");
-    sw.classList.toggle("on", on === true);
     sw.disabled = state.toggling || !!s.auth_error;
 
     if (s.auth_error) {
@@ -140,11 +186,11 @@
       banner("");
     }
 
-    if (!state.countdownBusy) state.countdown = s.countdown || null;
-    state.serverTime = s.server_time || Math.floor(Date.now() / 1000);
-    state.serverOffset = state.serverTime - Date.now() / 1000;
+    if (!state.countdownBusy) applyCountdown(s.countdown);
     renderCountdown();
   }
+
+  let reconcileSeq = 0;
 
   async function togglePower() {
     if (state.toggling) return;
@@ -152,11 +198,13 @@
     const target = !sw.classList.contains("on");
     state.toggling = true;
     sw.disabled = true;
+    state.optimistic = null;
     // Optimistic UI: the plug is fast; don't wait for a cloud round-trip
     // before moving the switch. The backend confirms and clears syncing.
     sw.classList.toggle("on", target);
     $("#powerLabel").textContent = target ? "正在开启…" : "正在关闭…";
     banner("正在同步插座状态…", false);
+    const seq = ++reconcileSeq;
     try {
       const r = await api("api/toggle", { method: "POST", body: { on: target } });
       if (r.busy) {
@@ -169,7 +217,7 @@
       // the cloud acknowledges. Reconcile in the background.
       state.toggling = false;
       sw.disabled = false;
-      reconcile(target);
+      reconcile(target, seq);
     } catch (e) {
       banner(`操作失败：${e.message}`, true);
       await loadState();
@@ -179,11 +227,14 @@
     }
   }
 
-  async function reconcile(target) {
-    for (let i = 0; i < 20; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 1000));
+  async function reconcile(target, seq) {
+    for (let i = 0; i < 24; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      // 用户又拨了一次：这一轮的结论已经过期，别拿旧结果去覆盖新状态
+      if (seq !== reconcileSeq) return;
       try {
         const s = await api("api/state");
+        if (seq !== reconcileSeq) return;
         renderState(s);
         if (!s.syncing) {
           if (s.on !== target) banner("插座状态已回读，和指令不一致。", true);
@@ -381,31 +432,23 @@
     if (state.countdownBusy) return;
     try {
       const r = await api("api/state");
-      state.countdown = r.countdown;
-      state.serverTime = r.server_time || state.serverTime;
-      state.serverOffset = state.serverTime - Date.now() / 1000;
+      applyCountdown(r.countdown);
       renderCountdown();
     } catch (_) {}
   }
 
   function renderCountdown() {
     const box = $("#countdownBox");
-    const cd = state.countdown;
-    const base = Number(cd?.count || 0);
-    const sampled = Number(cd?.sampled_at || 0);
-    const now = Date.now() / 1000 + (state.serverOffset || 0);
-    let elapsed = 0;
-    if (sampled) {
-      elapsed = Math.max(0, now - sampled);
-    } else if (state.serverTime) {
-      elapsed = Math.max(0, now - state.serverTime);
-    }
-    const count = Math.max(0, Math.floor(base - elapsed));
-    if (!count) {
+    const cd = state.cd;
+    const raw = Math.floor(countdownLeft());
+    // 只减不增：云端 remain 抖一下也不会把数字顶回去
+    const count = cd ? Math.min(raw, state.cdShown || raw) : 0;
+    if (!cd || count <= 0) {
       box.className = "countdown muted";
       box.textContent = "无进行中的倒计时";
       return;
     }
+    state.cdShown = count;
     const total = Math.max(Number(cd?.total || count || 1), 1);
     const action = Number(cd?.action ?? cd?.raw?.action) === 1 ? "开启" : "关闭";
     const mm = Math.floor(count / 60);
@@ -422,40 +465,41 @@
     if (!minutes || minutes < 1) return;
     const action = Number($("#countdownAction").value);
     const total = Math.round(minutes * 60);
-    const prev = state.countdown;
+    const prev = state.cd;
     state.countdownBusy = true;
-    const optimisticAt = Date.now() / 1000 + (state.serverOffset || 0);
-    state.countdown = { count: total, total, action, sampled_at: optimisticAt };
+    state.optimistic = null;
+    applyCountdown({ count: total, total, action }, true);
     renderCountdown();
     try {
       const r = await api("api/countdown", { method: "POST", body: { seconds: total, action } });
-      state.countdown = r;
       state.countdownBusy = false;
+      applyCountdown(r, true);
       renderCountdown();
       banner("");
       await loadState();
     } catch (err) {
       state.countdownBusy = false;
-      state.countdown = prev;
+      state.cd = prev;
       renderCountdown();
       banner(`倒计时设置失败：${err.message}`, true);
     }
   }
 
   async function cancelCountdown() {
-    const prev = state.countdown;
+    const prev = state.cd;
     state.countdownBusy = true;
-    state.countdown = { count: 0, total: 0, action: 0, sampled_at: Date.now() / 1000 + (state.serverOffset || 0) };
+    state.optimistic = null;
+    applyCountdown(null, true);
     renderCountdown();
     try {
       const r = await api("api/countdown/delete", { method: "POST", body: {} });
-      state.countdown = r;
       state.countdownBusy = false;
+      applyCountdown(r, true);
       renderCountdown();
       await loadState();
     } catch (err) {
       state.countdownBusy = false;
-      state.countdown = prev;
+      state.cd = prev;
       renderCountdown();
       banner(`取消失败：${err.message}`, true);
     }
@@ -469,7 +513,25 @@
     state.pollTimer = setInterval(tick, 5000);
     if (state.tickTimer) clearInterval(state.tickTimer);
     state.tickTimer = setInterval(() => {
-      if (state.countdown && Number(state.countdown.count) > 0) renderCountdown();
+      if (!state.cd) return;
+      if (countdownLeft() <= 0) {
+        if (!state.cdFired) {
+          // 插座到点会自己动作。先把开关按结果摆好，再去后端确认，
+          // 否则要等下一次 5s 轮询（云端缓存慢时更久）才会变。
+          const target = Number(state.cd.action) === 1;
+          state.cdFired = true;
+          state.cd = null;
+          state.cdShown = 0;
+          state.optimistic = { on: target, at: Date.now() };
+          paintPower(target, true);
+          banner("倒计时到点，正在确认插座状态…", false);
+          renderCountdown();
+          loadState();
+          setTimeout(loadState, 1500);
+        }
+        return;
+      }
+      renderCountdown();
     }, 1000);
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible") loadState();

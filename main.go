@@ -368,6 +368,7 @@ type countdownData struct {
 	Total     int            `json:"total"`
 	Action    int            `json:"action"`
 	SampledAt int64          `json:"sampled_at"`
+	HasRemain bool           `json:"-"` // 云端这次是否真的给了 remain
 	Raw       map[string]any `json:"raw"`
 }
 
@@ -542,14 +543,12 @@ func (c *cloudClient) countdown() (countdownData, error) {
 		return countdownData{}, err
 	}
 	total := int(num(m["count"]))
-	remain := total
+	cd := countdownData{Total: total, Action: int(num(m["action"])), Raw: m}
 	if v, ok := m["remain"]; ok {
-		remain = int(num(v))
+		cd.Count = int(num(v))
+		cd.HasRemain = true
 	}
-	return countdownData{
-		Count: remain, Total: total, Action: int(num(m["action"])),
-		SampledAt: time.Now().Unix(), Raw: m,
-	}, nil
+	return cd, nil
 }
 
 func (c *cloudClient) addCountdown(seconds, action int) error {
@@ -933,11 +932,18 @@ type poller struct {
 	state      pollState
 	cd         countdownData
 	cdTS       time.Time
+	cdAction   int
+	cdDeadline time.Time // 倒计时本地判定的到点时刻
+	cdMute     time.Time // 到点后的一小段静默期，忽略云端还在报的旧剩余量
 	wakeCh     chan struct{}
 	lastCmd    time.Time
 	syncTarget *bool
 	syncSince  time.Time
 	ledTS      time.Time
+	ledHold    time.Time // 刚设置过 LED，这段时间内不接受与本地不一致的回读
+	timerAts   []time.Time
+	timerTS    time.Time
+	fastUntil  time.Time // 计划事件到点后的快速回读窗口
 }
 
 func (p *poller) setInterval(v int) {
@@ -974,18 +980,180 @@ func (p *poller) countdownDue(d time.Duration) bool {
 	return time.Since(p.cdTS) >= d
 }
 
-func (p *poller) getCountdown() countdownData {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.cd
+// countdownLeftLocked 按本地时钟折算此刻的剩余秒数。
+func (p *poller) countdownLeftLocked(now time.Time) int {
+	if p.cd.Count <= 0 || p.cdTS.IsZero() {
+		return 0
+	}
+	left := p.cd.Count - int(now.Sub(p.cdTS)/time.Second)
+	if left < 0 {
+		left = 0
+	}
+	return left
 }
 
-func (p *poller) setCountdown(cd countdownData) {
+// getCountdown 返回“此刻”的倒计时。云端 remain 只在拉取那一刻有效，
+// 直接把上次采样的值发给前端，UI 会按采样间隔一个台阶一个台阶地跳；
+// 这里按 cdTS 现算，并把 sampled_at 一起更新，前端插值才是连续的。
+func (p *poller) getCountdown() countdownData {
+	now := time.Now()
 	p.mu.Lock()
-	cd.SampledAt = time.Now().Unix()
-	p.cd = cd
-	p.cdTS = time.Now()
+	defer p.mu.Unlock()
+	cd := p.cd
+	cd.Count = p.countdownLeftLocked(now)
+	cd.SampledAt = now.Unix()
+	return cd
+}
+
+func (p *poller) setCountdown(cd countdownData) { p.armCountdown(cd, false) }
+
+// setCountdownExact 用于“刚由本端创建/取消”的倒计时：云端返回的就是权威值，
+// 不做单调收敛，否则紧接着取消再新建会被上一段的剩余量压住。
+func (p *poller) setCountdownExact(cd countdownData) { p.armCountdown(cd, true) }
+
+// armCountdown 记录云端倒计时，并做两件事：
+//  1. 同一段倒计时内剩余秒数只减不增——云端 remain 的粒度和时效都不稳定
+//     （偶尔缺失、偶尔回到满值），直接照抄会让 UI 反复回跳；
+//  2. 记下本地到点时刻，到点由 poller 主动回读开关状态。
+func (p *poller) armCountdown(cd countdownData, exact bool) {
+	now := time.Now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if exact {
+		p.cdMute = time.Time{}
+	}
+	// 刚在本地判过点：云端还在报旧值，别把它又当成一段新倒计时。
+	if p.cdMute.After(now) && cd.Count > 0 {
+		cd.Count, cd.Total = 0, 0
+	}
+	prevLeft := p.countdownLeftLocked(now)
+	if !cd.HasRemain {
+		// 云端这次没给 remain：还在跑就沿用本地估算，刚创建就按满值起步。
+		// total=0 表示确实没有倒计时，不能拿旧估算把它“复活”。
+		switch {
+		case prevLeft > 0 && cd.Total > 0:
+			cd.Count, cd.Total = prevLeft, p.cd.Total
+			cd.Action = p.cd.Action
+		case cd.Total > 0:
+			cd.Count = cd.Total
+		}
+	}
+	if cd.Count > 0 {
+		restarted := exact || prevLeft <= 0 || math.Abs(float64(cd.Total-p.cd.Total)) > 2
+		if !restarted && cd.Count > prevLeft+5 {
+			// 同一段倒计时里剩余量倒退：沿用本地估算
+			cd.Count = prevLeft
+			cd.Total = p.cd.Total
+			cd.Action = p.cd.Action
+		}
+		cd.SampledAt = now.Unix()
+		p.cd, p.cdTS = cd, now
+		p.cdAction = cd.Action
+		// 新的一段倒计时（含“取消后再建一个更长的”）必须重置到点时间，
+		// 否则会沿用上一段更早的 deadline 提前触发。
+		dl := now.Add(time.Duration(cd.Count) * time.Second)
+		if restarted || p.cdDeadline.IsZero() || dl.Before(p.cdDeadline) {
+			p.cdDeadline = dl
+		}
+		return
+	}
+	cd.SampledAt = now.Unix()
+	p.cd, p.cdTS = cd, now
+	p.cdDeadline = time.Time{}
+}
+
+// setTimers 记下定时器下一次到点的时刻，用来在到点前后主动回读状态。
+// 只按“每天的这个时间”算，不依赖 repeat 位序（位序还没和官方 App 对齐）：
+// 多回读一次最多浪费一个请求，点错状态才是真问题。
+func (p *poller) setTimers(items []timerItem) {
+	now := time.Now().In(loc)
+	ats := make([]time.Time, 0, len(items))
+	for _, t := range items {
+		if t.Enabled != 1 {
+			continue
+		}
+		m := ((t.Time % 1440) + 1440) % 1440
+		at := time.Date(now.Year(), now.Month(), now.Day(), m/60, m%60, 0, 0, loc)
+		if !at.After(now.Add(2 * time.Second)) {
+			at = at.Add(24 * time.Hour)
+		}
+		ats = append(ats, at)
+	}
+	p.mu.Lock()
+	p.timerAts = ats
+	p.timerTS = now
 	p.mu.Unlock()
+}
+
+func (p *poller) timersDue(d time.Duration) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return time.Since(p.timerTS) >= d
+}
+
+func (p *poller) touchTimers() {
+	p.mu.Lock()
+	p.timerTS = time.Now()
+	p.mu.Unlock()
+}
+
+// takeDueEvent 处理“插座自己动作”的计划事件（倒计时到点、定时器到点）。
+// 返回 fired 时调用方要立刻重新回读状态，而不是等下一个轮询周期：
+// 这类动作没有 HTTP 请求进来，不主动看就只能等 10 秒后的轮询。
+func (p *poller) takeDueEvent() (fired bool, action int, known bool) {
+	now := time.Now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.cdDeadline.IsZero() && !now.Before(p.cdDeadline) {
+		action = p.cdAction
+		p.cdDeadline = time.Time{}
+		p.cdMute = now.Add(30 * time.Second)
+		p.cd, p.cdTS = countdownData{}, now
+		p.fastUntil = now.Add(15 * time.Second)
+		return true, action, true
+	}
+	for i := range p.timerAts {
+		if now.Before(p.timerAts[i]) {
+			continue
+		}
+		for !p.timerAts[i].After(now) {
+			p.timerAts[i] = p.timerAts[i].Add(24 * time.Hour)
+		}
+		p.fastUntil = now.Add(15 * time.Second)
+		fired = true
+	}
+	return fired, 0, false
+}
+
+// nextWait 决定这一轮之后睡多久：事件到点前后用 1 秒间隔，其他时候按轮询间隔，
+// 但如果下一个计划事件比轮询间隔更近，就提前醒一次。
+func (p *poller) nextWait(interval int) time.Duration {
+	now := time.Now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if now.Before(p.fastUntil) {
+		return time.Second
+	}
+	wait := time.Duration(interval) * time.Second
+	next := time.Time{}
+	if !p.cdDeadline.IsZero() {
+		next = p.cdDeadline
+	}
+	for _, at := range p.timerAts {
+		if next.IsZero() || at.Before(next) {
+			next = at
+		}
+	}
+	if !next.IsZero() {
+		if d := next.Sub(now); d > 0 && d < wait {
+			if d < 500*time.Millisecond {
+				d = 500 * time.Millisecond
+			}
+			wait = d
+		}
+	}
+	return wait
 }
 
 func (p *poller) clearAuth() {
@@ -1011,22 +1179,22 @@ func (p *poller) sleepOrWake(d time.Duration) {
 	}
 }
 
-func (p *poller) applyOn(on bool, syncing bool) {
+// beginSync 进入“等云端追上目标”的状态：UI 立刻显示目标值，
+// 在 syncWindow 内保留目标，直到回读一致或窗口到期。
+func (p *poller) beginSync(on bool) {
+	now := time.Now()
 	p.mu.Lock()
-	p.state.On = &on
+	v := on
+	p.state.On = &v
 	p.state.Online = true
-	p.state.Syncing = syncing
-	p.state.LastUpdate = time.Now().Unix()
-	p.lastCmd = time.Now()
-	if syncing {
-		v := on
-		p.syncTarget = &v
-		p.syncSince = time.Now()
-		time.AfterFunc(syncWindow, func() { p.clearSyncing(on) })
-	} else {
-		p.syncTarget = nil
-	}
+	p.state.Syncing = true
+	p.state.LastUpdate = now.Unix()
+	p.lastCmd = now // 作废在途的旧轮询结果
+	p.syncTarget = &v
+	p.syncSince = now
 	p.mu.Unlock()
+	// 兜底：poller 卡住时也要能退出同步态
+	time.AfterFunc(syncWindow, func() { p.clearSyncing(on) })
 }
 
 func (p *poller) clearSyncing(on bool) {
@@ -1046,11 +1214,41 @@ func (p *poller) setCommandError(err error) {
 	p.mu.Unlock()
 }
 
+// setLED 记录“本地刚设置成功”的 LED 状态，并把回读计时和保持窗口推后，
+// 避免云端缓存还没更新时把用户刚拨的开关弹回去。
 func (p *poller) setLED(on bool) {
+	now := time.Now()
 	p.mu.Lock()
 	v := on
 	p.state.LED = &v
+	p.ledTS = now
+	p.ledHold = now.Add(60 * time.Second)
 	p.mu.Unlock()
+}
+
+func (p *poller) ledDue(d time.Duration) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return time.Since(p.ledTS) >= d
+}
+
+func (p *poller) touchLED() {
+	p.mu.Lock()
+	p.ledTS = time.Now()
+	p.mu.Unlock()
+}
+
+func (p *poller) acceptLED(on bool) {
+	now := time.Now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if now.Before(p.ledHold) && p.state.LED != nil && *p.state.LED != on {
+		p.ledTS = now // 刚设置过，这个值大概率是云端缓存
+		return
+	}
+	v := on
+	p.state.LED = &v
+	p.ledTS = now
 }
 
 func isAuthErr(err error) bool {
@@ -1121,9 +1319,9 @@ func (p *poller) run() {
 			since := p.syncSince
 			p.mu.Unlock()
 
-			if syncing && target != nil && on != *target {
-				ts := time.Now().Unix()
-				waiting := time.Since(since) < syncWindow
+			ts := time.Now().Unix()
+			// 云端还没追上目标，且仍在同步窗口内：保留目标状态继续等。
+			if syncing && target != nil && on != *target && time.Since(since) < syncWindow {
 				p.mu.Lock()
 				p.state.Online = true
 				p.state.AuthError = false
@@ -1135,64 +1333,64 @@ func (p *poller) run() {
 					p.state.VoltageV = el.VoltageV
 					p.state.CurrentA = el.CurrentA
 				}
-				if !waiting {
-					// The cloud status cache is still stale after the short sync
-					// window. Keep the commanded state visible; the next normal
-					// poll will correct it if the command actually failed.
-					p.state.Syncing = false
-					p.syncTarget = nil
-				}
 				p.mu.Unlock()
-				if waiting {
-					if time.Since(since) < 2500*time.Millisecond {
-						select {
-						case <-time.After(300 * time.Millisecond):
-						case <-p.wakeCh:
-						}
-						continue
-					}
-					// Keep the optimistic state for the rest of syncWindow, but
-					// use the normal poll interval instead of hammering the
-					// cloud every 300ms.
+				// 窗口前段密集重试，之后改用正常间隔，别把云端打爆。
+				wait := time.Duration(interval) * time.Second
+				if time.Since(since) < 3*time.Second {
+					wait = 300 * time.Millisecond
 				}
-			} else {
-				ts := time.Now().Unix()
-				if el != nil {
-					p.st.addSample(ts, el.PowerW, interval)
-				}
-				p.mu.Lock()
-				p.state.Online = true
-				p.state.AuthError = false
-				p.state.Error = ""
-				p.state.ElectricError = eerr
-				p.state.LastUpdate = ts
-				p.state.Syncing = false
-				p.syncTarget = nil
-				v := on
-				p.state.On = &v
-				if el != nil {
-					p.state.PowerW = el.PowerW
-					p.state.VoltageV = el.VoltageV
-					p.state.CurrentA = el.CurrentA
-				}
-				p.mu.Unlock()
+				p.sleepOrWake(wait)
+				continue
 			}
+
+			// 已确认，或窗口到期：以云端回读为准（不再留着乐观值假装成功）。
+			if el != nil {
+				p.st.addSample(ts, el.PowerW, interval)
+			}
+			p.mu.Lock()
+			p.state.Online = true
+			p.state.AuthError = false
+			p.state.Error = ""
+			p.state.ElectricError = eerr
+			p.state.LastUpdate = ts
+			p.state.Syncing = false
+			p.syncTarget = nil
+			v := on
+			p.state.On = &v
+			if el != nil {
+				p.state.PowerW = el.PowerW
+				p.state.VoltageV = el.VoltageV
+				p.state.CurrentA = el.CurrentA
+			}
+			p.mu.Unlock()
+		}
+		// 倒计时/定时器到点是插座自己动作，不会有任何请求进来；这里主动回读一次。
+		if fired, action, known := p.takeDueEvent(); fired {
+			if known {
+				p.beginSync(action == 1)
+			}
+			continue
 		}
 		if p.countdownDue(30 * time.Second) {
 			if cd, err := p.c.countdown(); err == nil {
 				p.setCountdown(cd)
 			}
 		}
-		if time.Since(p.ledTS) >= 30*time.Second {
-			if led, err := p.c.led(); err == nil {
-				p.setLED(led)
+		if p.timersDue(5 * time.Minute) {
+			if items, err := p.c.timers(); err == nil {
+				p.setTimers(items)
+			} else {
+				p.touchTimers()
 			}
-			p.ledTS = time.Now()
 		}
-		select {
-		case <-time.After(time.Duration(interval) * time.Second):
-		case <-p.wakeCh:
+		if p.ledDue(30 * time.Second) {
+			if led, err := p.c.led(); err == nil {
+				p.acceptLED(led)
+			} else {
+				p.touchLED()
+			}
 		}
+		p.sleepOrWake(p.nextWait(interval))
 	}
 }
 
@@ -1451,6 +1649,7 @@ func (s *appServer) api(w http.ResponseWriter, r *http.Request) {
 			s.cloudErr(w, err)
 			return
 		}
+		s.poll.setTimers(items)
 		s.writeJSON(w, 200, map[string]any{"items": items})
 	case "/api/countdown":
 		cd, err := s.cloud.countdown()
@@ -1492,7 +1691,7 @@ func (s *appServer) apiPost(w http.ResponseWriter, r *http.Request, path string)
 		// Do not block the HTTP response on the cloud command: the cloud can
 		// take seconds to acknowledge, while the plug itself switches at once.
 		// The UI moves optimistically; the poller confirms the real state.
-		s.poll.applyOn(on, true)
+		s.poll.beginSync(on)
 		s.poll.wake()
 		s.writeJSON(w, 200, map[string]any{
 			"ok": true, "on": on, "syncing": true, "queued": true,
@@ -1564,6 +1763,7 @@ func (s *appServer) apiPost(w http.ResponseWriter, r *http.Request, path string)
 			return
 		}
 		items, _ := s.cloud.timers()
+		s.poll.setTimers(items)
 		s.writeJSON(w, 200, map[string]any{"ok": true, "timer_id": id, "items": items})
 	case "/api/timers/delete":
 		m, ok := s.jsonBody(w, r)
@@ -1590,6 +1790,7 @@ func (s *appServer) apiPost(w http.ResponseWriter, r *http.Request, path string)
 			return
 		}
 		items, _ := s.cloud.timers()
+		s.poll.setTimers(items)
 		s.writeJSON(w, 200, map[string]any{"ok": true, "items": items})
 	case "/api/countdown":
 		m, ok := s.jsonBody(w, r)
@@ -1636,8 +1837,9 @@ func (s *appServer) apiPost(w http.ResponseWriter, r *http.Request, path string)
 			s.cloudErr(w, err)
 			return
 		}
-		s.poll.setCountdown(cd)
-		s.writeJSON(w, 200, map[string]any{"ok": true, "count": cd.Count, "total": cd.Total, "action": cd.Action, "sampled_at": cd.SampledAt, "raw": cd.Raw})
+		s.poll.setCountdownExact(cd)
+		out := s.poll.getCountdown()
+		s.writeJSON(w, 200, map[string]any{"ok": true, "count": out.Count, "total": out.Total, "action": out.Action, "sampled_at": out.SampledAt, "raw": out.Raw})
 	case "/api/countdown/delete":
 		if err := s.cloud.delCountdown(); err != nil {
 			s.cloudErr(w, err)
@@ -1648,8 +1850,9 @@ func (s *appServer) apiPost(w http.ResponseWriter, r *http.Request, path string)
 			s.cloudErr(w, err)
 			return
 		}
-		s.poll.setCountdown(cd)
-		s.writeJSON(w, 200, map[string]any{"ok": true, "count": cd.Count, "total": cd.Total, "action": cd.Action, "sampled_at": cd.SampledAt, "raw": cd.Raw})
+		s.poll.setCountdownExact(cd)
+		out := s.poll.getCountdown()
+		s.writeJSON(w, 200, map[string]any{"ok": true, "count": out.Count, "total": out.Total, "action": out.Action, "sampled_at": out.SampledAt, "raw": out.Raw})
 	case "/api/led":
 		m, ok := s.jsonBody(w, r)
 		if !ok {
